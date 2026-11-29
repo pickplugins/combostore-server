@@ -8,6 +8,148 @@ use Exception;
 
 class PathaoCourier
 {
+    use CourierFraudTrait;
+
+    const PANEL_URL = 'https://merchant.pathao.com';
+
+    /** Can the delivery-history lookup run? It logs into the merchant panel with the saved username/password. */
+    public function fraud_check_available()
+    {
+        return $this->username !== '' && $this->password !== '';
+    }
+
+    /**
+     * A phone's Pathao delivery history, from the merchant panel's own
+     * customer check (POST /api/v1/user/success after POST /api/v1/login with
+     * the merchant username/password - the same ones the courier API uses).
+     *
+     * Counts sit under data.customer.* (older answers) or data.*. Pathao has
+     * been moving to rating tiers (excellent/good/regular/new/fraud
+     * customer) and may hide the counts (show_count false); then the result
+     * is a rating with has_counts false - never an invented 0/0.
+     */
+    public function fraud_check($phone, $force = false)
+    {
+        $phone = $this->fraud_normalize_phone($phone);
+
+        if (!$phone) {
+            return ['success' => false, 'message' => 'Enter a valid Bangladeshi mobile number (01XXXXXXXXX).'];
+        }
+
+        if (!$this->fraud_check_available()) {
+            return ['success' => false, 'message' => 'Pathao is not set up: add the merchant username and password in Settings -> Couriers -> Pathao.'];
+        }
+
+        $cache_key = 'cstore_pathao_fraud_' . md5($phone);
+        if ($cached = $this->fraud_cached($cache_key, $force)) {
+            return $cached;
+        }
+
+        $answer = null;
+
+        for ($attempt = 0; $attempt < 2 && !$this->fraud_out_of_time(); $attempt++) {
+            $token = $this->panel_token($attempt > 0);
+
+            if (!$token) {
+                return ['success' => false, 'phone' => $phone, 'message' => 'Pathao merchant panel login failed; check the username and password.'];
+            }
+
+            $res = wp_remote_post(self::PANEL_URL . '/api/v1/user/success', [
+                'timeout' => $this->fraud_timeout(),
+                'headers' => $this->fraud_browser_headers(self::PANEL_URL, [
+                    'Content-Type'  => 'application/json',
+                    'Authorization' => 'Bearer ' . $token,
+                ]),
+                'body' => wp_json_encode(['phone' => $phone]),
+            ]);
+
+            if (is_wp_error($res)) {
+                return ['success' => false, 'phone' => $phone, 'message' => 'Pathao: ' . $res->get_error_message()];
+            }
+
+            $code = (int) wp_remote_retrieve_response_code($res);
+
+            if ($code === 401) {
+                continue; // expired token: log in again once
+            }
+
+            $answer = json_decode(wp_remote_retrieve_body($res), true);
+
+            if ($code !== 200) {
+                $message = is_array($answer) && !empty($answer['message']) && is_scalar($answer['message']) ? $answer['message'] : 'HTTP ' . $code;
+                return ['success' => false, 'phone' => $phone, 'message' => 'Pathao: ' . $message];
+            }
+
+            break;
+        }
+
+        $data = is_array($answer) && isset($answer['data']) && is_array($answer['data']) ? $answer['data'] : null;
+
+        if (!$data) {
+            return ['success' => false, 'phone' => $phone, 'message' => 'Pathao did not return a customer record.'];
+        }
+
+        $customer = isset($data['customer']) && is_array($data['customer']) ? $data['customer'] : [];
+        $show_count = !array_key_exists('show_count', $data) || $data['show_count'] !== false;
+
+        $success = $show_count ? $this->fraud_first_number([$customer, $data], ['successful_delivery', 'successful_deliveries', 'success', 'delivered', 'total_delivered']) : null;
+        $total   = $show_count ? $this->fraud_first_number([$customer, $data], ['total_delivery', 'total_deliveries', 'total', 'total_parcel', 'total_order']) : null;
+
+        $rating = $data['customer_rating'] ?? ($customer['rating'] ?? null);
+        /* "Fraud Customer" / "fraud-customer" read as fraud_customer too. */
+        $rating = is_string($rating) && trim($rating) !== '' ? sanitize_key(preg_replace('/[\s\-]+/', '_', trim($rating))) : null;
+        $risks = [
+            'excellent_customer' => 'low',
+            'good_customer'      => 'low',
+            'regular_customer'   => 'medium',
+            'new_customer'       => 'medium',
+            'fraud_customer'     => 'high',
+        ];
+
+        if ($success === null && $total === null && !$rating) {
+            return ['success' => false, 'phone' => $phone, 'message' => 'Pathao returned no delivery counts or rating.'];
+        }
+
+        return $this->fraud_result($cache_key, $phone, 'Pathao', 'pathao_panel', $total, $success, [
+            'rating' => $rating,
+            'risk'   => $rating && isset($risks[$rating]) ? $risks[$rating] : null,
+        ]);
+    }
+
+    /** Merchant panel bearer token, cached 50 minutes. */
+    private function panel_token($fresh = false)
+    {
+        $key = 'cstore_pathao_panel_' . md5($this->username);
+
+        if (!$fresh) {
+            $token = get_transient($key);
+            if (is_string($token) && $token !== '') {
+                return $token;
+            }
+        }
+
+        delete_transient($key);
+
+        $res = wp_remote_post(self::PANEL_URL . '/api/v1/login', [
+            'timeout' => $this->fraud_timeout(),
+            'headers' => $this->fraud_browser_headers(self::PANEL_URL, ['Content-Type' => 'application/json']),
+            'body'    => wp_json_encode(['username' => $this->username, 'password' => $this->password]),
+        ]);
+
+        if (is_wp_error($res) || (int) wp_remote_retrieve_response_code($res) !== 200) {
+            return '';
+        }
+
+        $body = json_decode(wp_remote_retrieve_body($res), true);
+        $token = is_array($body) && isset($body['access_token']) && is_string($body['access_token']) ? trim($body['access_token']) : '';
+
+        if ($token !== '') {
+            set_transient($key, $token, 50 * MINUTE_IN_SECONDS);
+        }
+
+        return $token;
+    }
+
     const SANDBOX_URL = 'https://courier-api-sandbox.pathao.com';
     const LIVE_URL    = 'https://api-hermes.pathao.com';
 

@@ -19,6 +19,151 @@ use Exception;
  */
 class PaperflyCourier
 {
+    use CourierFraudTrait;
+
+    const PANEL_API = 'https://go-app.paperfly.com.bd/merchant/api/react';
+    const PANEL_ORIGIN = 'https://go.paperfly.com.bd';
+
+    /** The smart-check key: couriers.paperfly.smart_check_key, else the merchant API key. */
+    private function smart_check_key()
+    {
+        $settings = get_option('combo_store_settings', []);
+        $key = trim((string) ($settings['couriers']['paperfly']['smart_check_key'] ?? ''));
+        return $key !== '' ? $key : $this->paperfly_key;
+    }
+
+    /** Can the delivery-history lookup run? Merchant panel login + a paperflykey. */
+    public function fraud_check_available()
+    {
+        return $this->username !== '' && $this->password !== '' && $this->smart_check_key() !== '';
+    }
+
+    /**
+     * A phone's Paperfly delivery history from the merchant panel's Smart
+     * Check (go.paperfly.com.bd): log in at authentication/login_using_password.php
+     * with the merchant username/password, then POST
+     * smart-check/smart-check-v2.php?search_text=<phone> with the bearer
+     * token and a `paperflykey` header. Answer: total, delivered, partial,
+     * returned, and smart_check { delivery_rate, label, note }.
+     *
+     * The panel's own web app sends a fixed paperflykey of its own; this
+     * sends the merchant's key (or the "Fraud check: smart-check key"
+     * setting when one is saved). If Paperfly refuses it, that is the field
+     * to fill.
+     */
+    public function fraud_check($phone, $force = false)
+    {
+        $phone = $this->fraud_normalize_phone($phone);
+
+        if (!$phone) {
+            return ['success' => false, 'message' => 'Enter a valid Bangladeshi mobile number (01XXXXXXXXX).'];
+        }
+
+        if (!$this->fraud_check_available()) {
+            return ['success' => false, 'message' => 'Paperfly is not set up: add the merchant username, password and Paperfly key in Settings -> Couriers -> Paperfly.'];
+        }
+
+        $cache_key = 'cstore_paperfly_fraud_' . md5($phone);
+        if ($cached = $this->fraud_cached($cache_key, $force)) {
+            return $cached;
+        }
+
+        $data = null;
+        $last = '';
+
+        for ($attempt = 0; $attempt < 2 && !$this->fraud_out_of_time(); $attempt++) {
+            $token = $this->panel_token($attempt > 0);
+
+            if (!$token) {
+                return ['success' => false, 'phone' => $phone, 'message' => 'Paperfly merchant panel login failed; check the username and password.'];
+            }
+
+            $res = wp_remote_post(self::PANEL_API . '/smart-check/smart-check-v2.php?search_text=' . rawurlencode($phone), [
+                'timeout' => $this->fraud_timeout(),
+                'headers' => $this->fraud_browser_headers(self::PANEL_ORIGIN, [
+                    'Content-Type'  => 'application/json',
+                    'Authorization' => 'Bearer ' . $token,
+                    'paperflykey'   => $this->smart_check_key(),
+                ]),
+                'body' => wp_json_encode(['search_text' => $phone]),
+            ]);
+
+            if (is_wp_error($res)) {
+                return ['success' => false, 'phone' => $phone, 'message' => 'Paperfly: ' . $res->get_error_message()];
+            }
+
+            $code = (int) wp_remote_retrieve_response_code($res);
+            $body = json_decode(wp_remote_retrieve_body($res), true);
+
+            if ($code === 200 && is_array($body)) {
+                $data = $body;
+                break;
+            }
+
+            /* Anything else: drop the token and try once more. */
+            $last = is_array($body) && !empty($body['message']) && is_scalar($body['message']) ? $body['message'] : 'HTTP ' . $code;
+        }
+
+        if (!$data) {
+            return ['success' => false, 'phone' => $phone, 'message' => 'Paperfly: ' . ($last !== '' ? $last : 'no answer') . ' (if the key is refused, set "Fraud check: smart-check key").'];
+        }
+
+        if (isset($data['data']) && is_array($data['data']) && !isset($data['total'])) {
+            $data = $data['data'] + $data;
+        }
+
+        $total     = $this->fraud_first_number([$data], ['total', 'total_parcel', 'total_order']);
+        $delivered = $this->fraud_first_number([$data], ['delivered', 'total_delivered']);
+
+        if ($total === null && $delivered === null) {
+            return ['success' => false, 'phone' => $phone, 'message' => 'Paperfly returned no delivery counts.'];
+        }
+
+        $smart = isset($data['smart_check']) && is_array($data['smart_check']) ? $data['smart_check'] : [];
+
+        return $this->fraud_result($cache_key, $phone, 'Paperfly', 'paperfly_panel', $total, $delivered, [
+            'partial'  => isset($data['partial']) && is_numeric($data['partial']) ? (int) $data['partial'] : null,
+            'returned' => isset($data['returned']) && is_numeric($data['returned']) ? (int) $data['returned'] : null,
+            'rating'   => isset($smart['label']) && is_scalar($smart['label']) ? sanitize_text_field((string) $smart['label']) : null,
+            'note'     => isset($smart['note']) && is_scalar($smart['note']) ? sanitize_text_field((string) $smart['note']) : null,
+        ]);
+    }
+
+    /** Merchant panel bearer token, cached 50 minutes. */
+    private function panel_token($fresh = false)
+    {
+        $key = 'cstore_paperfly_panel_' . md5($this->username);
+
+        if (!$fresh) {
+            $token = get_transient($key);
+            if (is_string($token) && $token !== '') {
+                return $token;
+            }
+        }
+
+        delete_transient($key);
+
+        $res = wp_remote_post(self::PANEL_API . '/authentication/login_using_password.php', [
+            'timeout' => $this->fraud_timeout(),
+            'headers' => $this->fraud_browser_headers(self::PANEL_ORIGIN, ['Content-Type' => 'application/json']),
+            'body'    => wp_json_encode(['username' => $this->username, 'password' => $this->password]),
+        ]);
+
+        if (is_wp_error($res) || (int) wp_remote_retrieve_response_code($res) !== 200) {
+            return '';
+        }
+
+        $body = json_decode(wp_remote_retrieve_body($res), true);
+        $token = $body['token'] ?? ($body['user']['token'] ?? '');
+        $token = is_string($token) ? trim($token) : '';
+
+        if ($token !== '') {
+            set_transient($key, $token, 50 * MINUTE_IN_SECONDS);
+        }
+
+        return $token;
+    }
+
     const SANDBOX_URL = 'https://sandbox.paperfly.com.bd';
     const LIVE_URL    = 'https://api.paperfly.com.bd';
 

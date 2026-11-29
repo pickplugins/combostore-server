@@ -125,6 +125,11 @@ function upload_media_file($data)
   // upload file to server
   // @new use $file instead of $image_upload
   $file_return      = wp_handle_sideload($file, array('test_form' => false));
+  /* A rejected file (type not allowed, upload error...) used to fall through
+     and create an attachment with no file behind it. */
+  if (!empty($file_return['error']) || empty($file_return['file'])) {
+    return new WP_Error('upload_failed', !empty($file_return['error']) ? $file_return['error'] : 'The file could not be uploaded');
+  }
   $filename = $file_return['file'];
   $attachment = array(
     'post_mime_type' => $file_return['type'],

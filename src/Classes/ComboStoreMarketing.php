@@ -36,7 +36,9 @@ use Firebase\JWT\Key;
  * does not wait for WP-cron. Both run under one MySQL lock.
  *
  * Email goes over SMTP (PHPMailer, settings in option combo_store_marketing),
- * or through wp_mail when the mailer is set to "wordpress". SMS goes through
+ * through the store's selected SMTP server (Settings > API Keys > SMTP,
+ * ComboStoreSmtp) when the mailer is "store", or through wp_mail when it is
+ * "wordpress". SMS goes through
  * the configured provider: bulksmsbd, twilio, or a custom HTTP API.
  *
  * Credentials never leave the server: get_marketing_settings blanks secrets
@@ -561,6 +563,38 @@ class ComboStoreMarketing
     {
         $s = get_option(self::OPTION, []);
         return is_array($s) ? $s : [];
+    }
+
+    /**
+     * The mailer in force: "smtp" (Marketing's own server), "store" (the
+     * server selected in Settings > API Keys > SMTP) or "wordpress".
+     *
+     * "smtp" with no host of its own falls back to the store's selected server
+     * when there is one, so a store that set SMTP up once, in API Keys, does
+     * not have to set it up again here.
+     */
+    public function mailer()
+    {
+        $mailer = (string) $this->setting('email.mailer', 'smtp');
+
+        if ($mailer === 'smtp' && trim((string) $this->setting('smtp.host', '')) === '' && ComboStoreSmtp::selected_server()) {
+            return 'store';
+        }
+
+        return in_array($mailer, ['smtp', 'store', 'wordpress'], true) ? $mailer : 'smtp';
+    }
+
+    /** Why email cannot be sent right now, or '' when it can. */
+    private function mailer_problem()
+    {
+        switch ($this->mailer()) {
+            case 'wordpress':
+                return '';
+            case 'store':
+                return ComboStoreSmtp::selected_server() ? '' : 'Select an SMTP server in Settings > API Keys > SMTP first.';
+            default:
+                return trim((string) $this->setting('smtp.host', '')) === '' ? 'Set up SMTP in Marketing settings first.' : '';
+        }
     }
 
     public function setting($path, $default = null)
@@ -1476,7 +1510,7 @@ class ComboStoreMarketing
             if (trim(wp_strip_all_tags((string) $c->body)) === '' && stripos((string) $c->body, '<img') === false) return 'The email has no content.';
             $from = $c->from_email ?: $this->setting('email.from_email', '');
             if (!is_email($from)) return 'Set a "from" email address on the campaign or in Marketing settings.';
-            if ($this->setting('email.mailer', 'smtp') === 'smtp' && trim((string) $this->setting('smtp.host', '')) === '') return 'Set up SMTP in Marketing settings first.';
+            if ($problem = $this->mailer_problem()) return $problem;
         } elseif ($c->channel === 'whatsapp') {
             $w = $this->merged_settings()['whatsapp'];
             if ($w['phone_number_id'] === '' || $w['access_token'] === '') return 'Connect WhatsApp in Marketing settings first.';
@@ -1773,7 +1807,7 @@ class ComboStoreMarketing
             'recent' => array_map(function ($r) use ($stats) { return $this->shape_campaign($r, $stats[(int) $r->id] ?? null); }, $recent),
             'automations' => $this->automations_summary(),
             'configured' => [
-                'email' => $this->setting('email.mailer', 'smtp') === 'wordpress' || trim((string) $this->setting('smtp.host', '')) !== '',
+                'email' => $this->mailer_problem() === '',
                 'sms' => (bool) $this->setting('sms.provider', ''),
                 'whatsapp' => $this->setting('whatsapp.phone_number_id', '') !== '' && $this->setting('whatsapp.access_token', '') !== '',
             ],
@@ -1851,6 +1885,11 @@ class ComboStoreMarketing
             update_option(self::OPTION, $saved, false);
             $s['whatsapp']['verify_token'] = $saved['whatsapp']['verify_token'];
         }
+        /* What "Store SMTP" would send through, for the settings screen - never the password. */
+        $store = ComboStoreSmtp::selected_server();
+        $s['store_smtp'] = $store ? ['label' => $store['label'], 'host' => $store['host'], 'port' => $store['port'], 'from_email' => $store['from_email']] : null;
+        $s['mailer_in_use'] = $this->mailer();
+
         $s['public_endpoints'] = [
             'whatsapp_webhook' => rest_url('combo-store/v2/mkt_whatsapp_webhook'),
             'unsubscribe' => rest_url('combo-store/v2/mkt_unsubscribe'),
@@ -1874,7 +1913,7 @@ class ComboStoreMarketing
         $e = $in('email');
         if ($e) {
             $out['email'] = [
-                'mailer' => ($e['mailer'] ?? '') === 'wordpress' ? 'wordpress' : 'smtp',
+                'mailer' => in_array($e['mailer'] ?? '', ['wordpress', 'store'], true) ? $e['mailer'] : 'smtp',
                 'from_name' => $text($e['from_name'] ?? ''),
                 'from_email' => is_email($e['from_email'] ?? '') ? sanitize_email($e['from_email']) : '',
                 'reply_to' => is_email($e['reply_to'] ?? '') ? sanitize_email($e['reply_to']) : '',
@@ -2240,7 +2279,20 @@ class ComboStoreMarketing
         $text = trim(preg_replace("/\n{3,}/", "\n\n", wp_strip_all_tags(preg_replace('/<(br|\/p|\/div|\/h[1-6]|\/li|\/tr)\b[^>]*>/i', "\n", $html))));
         $unsub = $values['{unsubscribe_url}'];
 
-        if ($this->setting('email.mailer', 'smtp') === 'wordpress') {
+        $mailer_kind = $this->mailer();
+        $store_server = $mailer_kind === 'store' ? ComboStoreSmtp::selected_server() : null;
+
+        if ($mailer_kind === 'store' && !$store_server) {
+            return ['ok' => false, 'error' => 'No SMTP server is selected in Settings > API Keys > SMTP'];
+        }
+
+        /* A store server with its own from address sends as that address - most providers allow no other. */
+        if ($store_server && $store_server['from_email'] !== '') {
+            if (!$reply_to && strcasecmp($from_email, $store_server['from_email']) !== 0) $reply_to = $from_email;
+            $from_email = $store_server['from_email'];
+        }
+
+        if ($mailer_kind === 'wordpress') {
             $headers = ['Content-Type: text/html; charset=UTF-8', 'From: ' . $from_name . ' <' . $from_email . '>'];
             if ($reply_to) $headers[] = 'Reply-To: ' . $reply_to;
             if ($message_id) {
@@ -2263,15 +2315,19 @@ class ComboStoreMarketing
                     require_once ABSPATH . WPINC . '/PHPMailer/Exception.php';
                 }
                 $mailer = new \PHPMailer\PHPMailer\PHPMailer(true);
-                $smtp = $this->merged_settings()['smtp'];
-                $mailer->isSMTP();
-                $mailer->Host = $smtp['host'];
-                $mailer->Port = (int) $smtp['port'];
-                $mailer->SMTPAuth = !empty($smtp['auth']);
-                $mailer->Username = $smtp['username'];
-                $mailer->Password = $smtp['password'];
-                $mailer->SMTPSecure = $smtp['encryption'] === 'none' ? '' : $smtp['encryption'];
-                $mailer->SMTPAutoTLS = $smtp['encryption'] !== 'none';
+                if ($store_server) {
+                    ComboStoreSmtp::apply_server($mailer, $store_server);
+                } else {
+                    $smtp = $this->merged_settings()['smtp'];
+                    $mailer->isSMTP();
+                    $mailer->Host = $smtp['host'];
+                    $mailer->Port = (int) $smtp['port'];
+                    $mailer->SMTPAuth = !empty($smtp['auth']);
+                    $mailer->Username = $smtp['username'];
+                    $mailer->Password = $smtp['password'];
+                    $mailer->SMTPSecure = $smtp['encryption'] === 'none' ? '' : $smtp['encryption'];
+                    $mailer->SMTPAutoTLS = $smtp['encryption'] !== 'none';
+                }
                 $mailer->SMTPKeepAlive = true;
                 $mailer->Timeout = 20;
                 $mailer->CharSet = 'UTF-8';

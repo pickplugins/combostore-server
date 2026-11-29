@@ -175,6 +175,122 @@ function cstore_courier_webhook_find_order($courier, $order_ref, $consignment_id
 
 
 /**
+ * A courier's status as one of the store's delivery statuses (the list in the
+ * dashboard's deliveryUi.jsx DELIVERY_STATUSES), or '' to leave the delivery
+ * as it is. "order.in-transit", "In Transit", "in_transit" are the same key.
+ *
+ * Steadfast's statuses are already delivery statuses; the others map onto
+ * them. A failed attempt is "hold": the parcel is still out, to be retried or
+ * returned. Filter: cstore_courier_delivery_status.
+ */
+function cstore_courier_delivery_status($courier, $courier_status)
+{
+    $key = strtolower(trim((string) $courier_status));
+    $key = preg_replace('/^order\./', '', $key);
+    $key = trim(preg_replace('/[\s_]+/', '-', $key), '-');
+
+    $map = [
+        'pending'                            => 'pending',
+        'in-review'                          => 'in_review',
+        'picked'                             => 'started',
+        'picked-up'                          => 'started',
+        'pickup-done'                        => 'started',
+        'at-the-sorting-hub'                 => 'in_transit',
+        'in-transit'                         => 'in_transit',
+        'received-at-last-mile-hub'          => 'in_transit',
+        'assigned-for-delivery'              => 'in_transit',
+        'ready-for-delivery'                 => 'in_transit',
+        'delivery-in-progress'               => 'in_transit',
+        'out-for-delivery'                   => 'in_transit',
+        'delivered'                          => 'delivered',
+        'partial-delivered'                  => 'partial_delivered',
+        'partial-delivery'                   => 'partial_delivered',
+        'delivered-approval-pending'         => 'delivered_approval_pending',
+        'partial-delivered-approval-pending' => 'partial_delivered_approval_pending',
+        'cancelled-approval-pending'         => 'cancelled_approval_pending',
+        'on-hold'                            => 'hold',
+        'hold'                               => 'hold',
+        'agent-hold'                         => 'hold',
+        'delivery-failed'                    => 'hold',
+        'failed'                             => 'hold',
+        'returned'                           => 'returned',
+        'paid-return'                        => 'returned',
+        'return-received'                    => 'returned',
+        'cancelled'                          => 'cancelled',
+        'canceled'                           => 'cancelled',
+        'pickup-cancelled'                   => 'cancelled',
+    ];
+
+    $status = $map[$key] ?? '';
+    return apply_filters('cstore_courier_delivery_status', $status, $courier_status, $courier);
+}
+
+
+/** The delivery a webhook is about (as an array), found like cstore_courier_webhook_find_order. */
+function cstore_courier_webhook_find_delivery($courier, $order_ref, $consignment_id)
+{
+    global $wpdb;
+    $table = $wpdb->prefix . 'cstore_deliveries';
+
+    if ($consignment_id !== '') {
+        $row = $wpdb->get_row($wpdb->prepare(
+            "SELECT id, order_id, status FROM $table WHERE courier = %s AND consignment_id = %s ORDER BY id DESC LIMIT 1",
+            $courier,
+            $consignment_id
+        ), ARRAY_A);
+        if ($row) return $row;
+    }
+
+    $order_ref = absint(preg_replace('/\D/', '', (string) $order_ref));
+    if ($order_ref) {
+        $row = $wpdb->get_row($wpdb->prepare(
+            "SELECT id, order_id, status FROM $table WHERE courier = %s AND order_id = %d ORDER BY id DESC LIMIT 1",
+            $courier,
+            $order_ref
+        ), ARRAY_A);
+        if ($row) return $row;
+    }
+
+    return null;
+}
+
+
+/**
+ * Moves the delivery to the courier's status, and fires
+ * cstore_delivery_status_changed (user 0, the courier in $context) so it is
+ * noted on the order like a rider's or staff member's change.
+ *
+ * A late event must not undo a finished delivery: once delivered, returned
+ * or cancelled it only moves between those (delivered → returned happens).
+ *
+ * Returns the new status, or '' when the delivery was left as it was.
+ */
+function cstore_courier_sync_delivery_status($courier, $delivery, $courier_status, $message = '', $consignment_id = '')
+{
+    if (!is_array($delivery) || empty($delivery['id'])) return '';
+
+    $new = cstore_courier_delivery_status($courier, $courier_status);
+    $old = (string) ($delivery['status'] ?? '');
+    if ($new === '' || $new === $old) return '';
+
+    $final = apply_filters('cstore_courier_delivery_final_statuses', ['delivered', 'partial_delivered', 'returned', 'cancelled'], $courier);
+    if (in_array($old, $final, true) && !in_array($new, $final, true)) return '';
+
+    global $wpdb;
+    $saved = $wpdb->update($wpdb->prefix . 'cstore_deliveries', ['status' => $new], ['id' => (int) $delivery['id']], ['%s'], ['%d']);
+    if ($saved === false) return '';
+
+    do_action('cstore_delivery_status_changed', (int) $delivery['id'], $new, $old, 0, [
+        'by'             => ucfirst($courier),
+        'message'        => (string) $message,
+        'consignment_id' => (string) $consignment_id,
+    ]);
+
+    return $new;
+}
+
+
+/**
  * Shared webhook flow: authorise, find the order, log tracking, move the
  * order status, add an order note.
  *
@@ -251,7 +367,22 @@ function cstore_courier_webhook_handle($courier, $data, $opts)
         }
     }
 
-    if ($courier_status !== '' || $message !== '') {
+    /* The delivery follows the courier too; its change is noted on the order
+       (ComboStoreDeliveryNotes), with the courier's message, so no second
+       note below. */
+    $delivery_status = cstore_courier_sync_delivery_status(
+        $courier,
+        cstore_courier_webhook_find_delivery($courier, $order_ref, $consignment_id),
+        $courier_status,
+        $message,
+        $consignment_id
+    );
+    if ($delivery_status !== '') {
+        $response['delivery_status'] = $delivery_status;
+        $response['order_note'] = true;
+    }
+
+    if ($delivery_status === '' && ($courier_status !== '' || $message !== '')) {
         $note = $label . ': ' . ($courier_status !== '' ? $courier_status : 'update');
         if ($message !== '') {
             $note .= ' - ' . $message;

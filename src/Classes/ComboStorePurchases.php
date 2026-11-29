@@ -382,6 +382,39 @@ class ComboStorePurchases
             $total = (int) $wpdb->get_var(!empty($count_params) ? $wpdb->prepare($count_sql, $count_params) : $count_sql);
                                                                                             
 
+        } elseif (!empty($prams['supplier_scope'])) {
+            /*
+                A supplier granted Purchases (Roles & Permissions): only the
+                purchases made from them, with the status filters. None of the
+                admin list's supplier counts or names, which describe other
+                suppliers.
+            */
+            $order  = strtoupper($order) === 'ASC' ? 'ASC' : 'DESC';
+            $where  = ["supplier_id = %d"];
+            $params = [absint($user_id)];
+
+            if (!empty($status)) {
+                $where[]  = "status = %s";
+                $params[] = $status;
+            }
+            if (!empty($payment_status)) {
+                $where[]  = "payment_status = %s";
+                $params[] = $payment_status;
+            }
+            if (!empty($from_date) && !empty($to_date)) {
+                $where[]  = "DATE(created_at) BETWEEN %s AND %s";
+                $params[] = $from_date;
+                $params[] = $to_date;
+            }
+
+            $where_sql = 'WHERE ' . implode(' AND ', $where);
+            $entries = $wpdb->get_results($wpdb->prepare("SELECT * FROM $table_purchases $where_sql ORDER BY id $order LIMIT %d, %d", array_merge($params, [$offset, $per_page])));
+            $total   = (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(id) FROM $table_purchases $where_sql", $params));
+
+            /* The store's own note is internal. */
+            foreach ($entries as $entry) {
+                unset($entry->note);
+            }
         } else {
             /* The creator is user_id; "userid" does not exist, so non-admins (store
                managers) got a SQL error and an empty list. */

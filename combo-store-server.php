@@ -3,7 +3,7 @@
 Plugin Name: Combo Store - Server
 Plugin URI: http://pickplugins.com/items/woocommerce-product-slider-for-wordpress/
 Description: combo-store
-Version: 1.0.7
+Version: 1.0.8
 Author: PickPlugins
 Text Domain: combostore-server
 Author URI: http://pickplugins.com
@@ -18,12 +18,23 @@ define('combo_store_plugin_url', plugins_url('/', __FILE__));
 define('combo_store_plugin_dir', plugin_dir_path(__FILE__));
 define('combo_store_plugin_file', __FILE__);
 define('combo_store_plugin_name', 'Combo Store');
-define('combo_store_plugin_version', '1.0.7');
+define('combo_store_plugin_version', '1.0.8');
 // define('JWT_AUTH_SECRET_KEY', '');
 
 if (file_exists(__DIR__ . '/vendor/autoload.php')) {
     require_once __DIR__ . '/vendor/autoload.php';
 }
+
+/*
+ * Fallback PSR-4 autoloader for ComboStore\ classes. vendor/ is gitignored, so a
+ * copy installed from the GitHub zipball (the plugin updater) has no Composer
+ * autoloader; without this every class is missing and the updater call fatals.
+ */
+spl_autoload_register(function ($class) {
+    if (strpos($class, 'ComboStore\\') !== 0) return;
+    $file = __DIR__ . '/src/' . str_replace('\\', '/', substr($class, strlen('ComboStore\\'))) . '.php';
+    if (is_file($file)) require_once $file;
+});
 
 
 
@@ -57,6 +68,21 @@ if (class_exists('ComboStore\Classes\ComboStoreAffiliates')) {
 /* Rider-only figures and details for the dashboard (combo-store/v2/*rider*). */
 if (class_exists('ComboStore\Classes\ComboStoreRiders')) {
     new ComboStore\Classes\ComboStoreRiders();
+}
+
+/* Rider sign-ups waiting for approval (combo-store/v2/*rider_application*). */
+if (class_exists('ComboStore\Classes\ComboStoreRiderApplications')) {
+    new ComboStore\Classes\ComboStoreRiderApplications();
+}
+
+/* Users overview: sign-ups, activity, buyers, roles, applications (combo-store/v2/get_users_stats; administrators). */
+if (class_exists('ComboStore\Classes\ComboStoreUsersOverview')) {
+    new ComboStore\Classes\ComboStoreUsersOverview();
+}
+
+/* Accounting overview: purchases, expenses and income (combo-store/v2/get_accounting_stats). */
+if (class_exists('ComboStore\Classes\ComboStoreAccounting')) {
+    new ComboStore\Classes\ComboStoreAccounting();
 }
 
 /* Supplier-only figures and details for the dashboard (combo-store/v2/*supplier*). */
@@ -109,9 +135,29 @@ if (class_exists('ComboStore\Classes\ComboStoreGeoIp')) {
     new ComboStore\Classes\ComboStoreGeoIp();
 }
 
+/* Outgoing mail through the SMTP server picked in Settings > API Keys > SMTP (combo-store/v2/*smtp*). */
+if (class_exists('ComboStore\Classes\ComboStoreSmtp')) {
+    new ComboStore\Classes\ComboStoreSmtp();
+}
+
+/* Google reCAPTCHA on the storefront's public forms (Settings > API Keys > reCAPTCHA, combo-store/v2/*recaptcha*). */
+if (class_exists('ComboStore\Classes\ComboStoreRecaptcha')) {
+    new ComboStore\Classes\ComboStoreRecaptcha();
+}
+
 /* A password change ends that user's existing sign-ins (JWT and cookie). */
 if (class_exists('ComboStore\Classes\ComboStoreTokenRevocation')) {
     new ComboStore\Classes\ComboStoreTokenRevocation();
+}
+
+/* Settings > Roles & Permissions: refuses a section's staff routes to a role it was taken from. */
+if (class_exists('ComboStore\Classes\ComboStoreRolePermissions')) {
+    new ComboStore\Classes\ComboStoreRolePermissions();
+}
+
+/* An order note when a rider changes a delivery's status (update_delivery_status). */
+if (class_exists('ComboStore\Classes\ComboStoreDeliveryNotes')) {
+    new ComboStore\Classes\ComboStoreDeliveryNotes();
 }
 
 if (class_exists('ComboStore\Classes\ComboRequestLemonsqueezy')) {
@@ -156,7 +202,7 @@ require_once(combo_store_plugin_dir . 'includes/functions-licenses.php');
 
 add_action('init', function () {
 
-
+    if (!class_exists('ComboStore\Classes\GithubPluginUpdater')) return;
 
     new GithubPluginUpdater(
         combo_store_plugin_file,

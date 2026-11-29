@@ -21,7 +21,12 @@ class ComboStoreOrders
 
     public function __construct() {}
 
-    function create_order($params)
+    /**
+     * $context is what the server knows about the request, never the body:
+     * customer_ip => { ip, country, source, user_agent, recorded_at }, saved
+     * under meta.customer_ip. Any customer_ip in $params['meta'] is dropped.
+     */
+    function create_order($params, $context = [])
     {
 
 
@@ -74,7 +79,13 @@ class ComboStoreOrders
         $cartItems = isset($params['cartItems']) ? stripslashes_deep($params['cartItems']) : [];
         $delivery_location = isset($params['delivery_location']) ? stripslashes_deep($params['delivery_location']) : [];
         $assign_to      = isset($params['assign_to']) ? stripslashes_deep($params['assign_to']) : [];
-        $meta      = isset($params['meta']) ? stripslashes_deep($params['meta']) : [];
+        $meta      = $this->order_meta_array(isset($params['meta']) ? stripslashes_deep($params['meta']) : []);
+        unset($meta['customer_ip']);
+        if (!empty($context['customer_ip']) && is_array($context['customer_ip'])) {
+            $meta['customer_ip'] = $context['customer_ip'];
+        }
+        /* The column held the raw array before (saved as "Array"); JSON now, NULL when empty. */
+        $meta = $meta ? wp_json_encode($meta) : null;
         $scheduled_at = isset($params['scheduled_at']) ? sanitize_text_field($params['scheduled_at']) : null;
 
 
@@ -146,7 +157,7 @@ class ComboStoreOrders
             'shipping_address' => $shipping_address,
             'shipping_city'   => $shipping_city,
             'shipping_country' => $shipping_country,
-            'assign_to' => $assign_to,
+            'assign_to' => $assign_to ? wp_json_encode($assign_to) : null, // JSON, as update_order saves it
             'meta'    => $meta,
             'scheduled_at'    => $scheduled_at,
             'created_at'      => get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s'),
@@ -363,6 +374,37 @@ class ComboStoreOrders
 
         $page = ($page == 0) ? 1 : $page;
 
+        /*
+            The list's search box (`keyword`), for staff: the customer's IP
+            (meta.customer_ip.ip, whole or its start, e.g. "41.63."), the order
+            number ("87" or "#87"), or the billing name, phone or email.
+        */
+        $keyword_where  = '';
+        $keyword_params = [];
+        $keyword = isset($prams['keyword']) ? trim(sanitize_text_field((string) $prams['keyword'])) : '';
+        if ($keyword !== '') {
+            global $wpdb;
+            $keyword  = substr($keyword, 0, 100);
+            $like     = '%' . $wpdb->esc_like($keyword) . '%';
+            $ip_start = $wpdb->esc_like($keyword) . '%';
+
+            /* JSON_VALID first: older rows hold "Array" or "null" in meta. */
+            $or = [
+                "(CASE WHEN JSON_VALID(meta) THEN JSON_UNQUOTE(JSON_EXTRACT(meta, '$.customer_ip.ip')) END) LIKE %s",
+                "billing_name LIKE %s",
+                "billing_phone LIKE %s",
+                "billing_email LIKE %s",
+            ];
+            $keyword_params = [$ip_start, $like, $like, $like];
+
+            if (preg_match('/^#?(\d+)$/', $keyword, $m)) {
+                $or[] = "id = %d";
+                $keyword_params[] = (int) $m[1];
+            }
+
+            $keyword_where = '(' . implode(' OR ', $or) . ')';
+        }
+
 
         global $wpdb;
 
@@ -384,6 +426,9 @@ class ComboStoreOrders
             if (!empty($status)) {
                 $where[]  = "status = %s";
                 $params[] = $status;
+            } else {
+                /* Trashed orders only show when the trash status is asked for. */
+                $where[] = "(status IS NULL OR status <> 'trash')";
             }
 
             if (!empty($payment_method)) {
@@ -399,6 +444,11 @@ class ComboStoreOrders
             if (!empty($customer_id)) {
                 $where[]  = "userid = %s";
                 $params[] = $customer_id;
+            }
+
+            if ($keyword_where !== '') {
+                $where[] = $keyword_where;
+                $params  = array_merge($params, $keyword_params);
             }
 
             if ($from_date && $to_date) {
@@ -492,6 +542,9 @@ class ComboStoreOrders
             if (!empty($status)) {
                 $where[]  = "status = %s";
                 $params[] = $status;
+            } else {
+                /* Trashed orders only show when the trash status is asked for. */
+                $where[] = "(status IS NULL OR status <> 'trash')";
             }
 
             if (!empty($payment_method)) {
@@ -515,6 +568,11 @@ class ComboStoreOrders
             if (!empty($customer_id)) {
                 $where[]  = "userid = %s";
                 $params[] = $customer_id;
+            }
+
+            if ($keyword_where !== '') {
+                $where[] = $keyword_where;
+                $params  = array_merge($params, $keyword_params);
             }
 
             if ($from_date && $to_date) {
@@ -600,6 +658,9 @@ class ComboStoreOrders
             if (!empty($status)) {
                 $where[]  = "status = %s";
                 $params[] = $status;
+            } else {
+                /* Trashed orders only show when the trash status is asked for. */
+                $where[] = "(status IS NULL OR status <> 'trash')";
             }
 
             if (!empty($payment_method)) {
@@ -615,6 +676,11 @@ class ComboStoreOrders
             if (!empty($customer_id)) {
                 $where[]  = "userid = %s";
                 $params[] = $customer_id;
+            }
+
+            if ($keyword_where !== '') {
+                $where[] = $keyword_where;
+                $params  = array_merge($params, $keyword_params);
             }
 
             if (!empty($user_id)) {
@@ -785,6 +851,16 @@ class ComboStoreOrders
 
         $order = $strip($order, self::PRIVATE_ORDER_FIELDS);
 
+        /* The address and browser the order was placed from are for store staff only. */
+        $meta = is_array($order) ? ($order['meta'] ?? null) : (is_object($order) ? ($order->meta ?? null) : null);
+        if ($meta !== null && $meta !== '') {
+            $meta = $this->order_meta_array($meta);
+            unset($meta['customer_ip']);
+            $meta = $meta ? wp_json_encode($meta) : null;
+            if (is_array($order)) $order['meta'] = $meta;
+            else $order->meta = $meta;
+        }
+
         foreach (['order_items', 'line_items'] as $list) {
             $items = is_array($order) ? ($order[$list] ?? null) : ($order->$list ?? null);
             if (!is_array($items)) continue;
@@ -898,7 +974,8 @@ class ComboStoreOrders
             'shipping_city'   => $shipping_city,
             'shipping_country' => $shipping_country,
             'assign_to' => wp_json_encode($assign_to),
-            'meta' => wp_json_encode($meta),
+            /* Only when sent: wp_json_encode(null) wrote "null" over the meta on every edit. */
+            'meta' => $meta !== null ? $this->merge_order_meta($order_id, $meta) : null,
             'scheduled_at'      => $scheduled_at,
             'created_at'      => $created_at,
             'updated_at'      => get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s'),
@@ -1508,11 +1585,17 @@ class ComboStoreOrders
             $where = array('id' => $order_id);
             $where_format = array('%d');
 
+            /* Each order keeps its own customer_ip. */
+            $row_data = $filtered_data;
+            if (isset($row_data['meta'])) {
+                $row_data['meta'] = $this->merge_order_meta($order_id, $meta);
+            }
+
             // Run update only if data exists
-            if (!empty($filtered_data)) {
+            if (!empty($row_data)) {
                 $updated = $wpdb->update(
                     $table,
-                    $filtered_data,
+                    $row_data,
                     $where,
                     $filtered_format,
                     $where_format
@@ -1588,6 +1671,40 @@ class ComboStoreOrders
 
 
 
+
+    /**
+     * An order's meta as an array: decodes a JSON string (also one encoded
+     * more than once, as edits used to save it). [] for anything else.
+     */
+    function order_meta_array($meta)
+    {
+        for ($i = 0; $i < 3 && is_string($meta); $i++) {
+            $decoded = json_decode($meta, true);
+            if ($decoded === null && json_last_error() !== JSON_ERROR_NONE) return [];
+            $meta = $decoded;
+        }
+        if (is_object($meta)) $meta = (array) $meta;
+        return is_array($meta) ? $meta : [];
+    }
+
+    /**
+     * The meta to save for an edit of an order: what was sent, with the
+     * stored customer_ip kept. customer_ip is the server's record of who
+     * placed the order, so a sent one is ignored.
+     */
+    function merge_order_meta($order_id, $meta)
+    {
+        global $wpdb;
+        $new = $this->order_meta_array($meta);
+        unset($new['customer_ip']);
+
+        $stored = $this->order_meta_array($wpdb->get_var($wpdb->prepare("SELECT meta FROM {$wpdb->prefix}cstore_orders WHERE id = %d", absint($order_id))));
+        if (!empty($stored['customer_ip'])) {
+            $new['customer_ip'] = $stored['customer_ip'];
+        }
+
+        return wp_json_encode($new ? $new : (object) []);
+    }
 
     /**
      * A line's `meta` column, JSON-encoded once.

@@ -17,6 +17,52 @@ class ComboStoreDatabase
 
         /* Shipping class tables, on sites that were activated before they existed. */
         add_action('rest_api_init', array($this, 'maybe_upgrade_shipping_schema'), 5);
+
+        /* The activity log's country column and indexes. */
+        add_action('rest_api_init', array($this, 'maybe_upgrade_activities_schema'), 5);
+    }
+
+    const ACTIVITIES_SCHEMA_VERSION = 1;
+
+    /**
+     * cstore_activities, v1:
+     * - country (two letters, from ComboStoreGeoIp) - geoPlugin's city never
+     *   came back once its free API closed;
+     * - value TEXT: it was VARCHAR(50), so anything past a product id was cut;
+     * - indexes on datetime, event and userid for the Activity screen's
+     *   filters (the table had only its id).
+     */
+    public function maybe_upgrade_activities_schema()
+    {
+        if ((int) get_option('combo_store_activities_schema', 0) >= self::ACTIVITIES_SCHEMA_VERSION) return;
+
+        global $wpdb;
+        $table = $wpdb->prefix . 'cstore_activities';
+
+        if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $table)) !== $table) return;
+
+        if (!$wpdb->get_var($wpdb->prepare("SHOW COLUMNS FROM $table LIKE %s", 'country'))) {
+            if ($wpdb->query("ALTER TABLE $table ADD COLUMN country VARCHAR(2) NOT NULL DEFAULT '' AFTER ip") === false) return;
+        }
+
+        $value = $wpdb->get_row($wpdb->prepare("SHOW COLUMNS FROM $table LIKE %s", 'value'));
+        if ($value && stripos((string) $value->Type, 'varchar') === 0) {
+            if ($wpdb->query("ALTER TABLE $table MODIFY value TEXT NULL") === false) return;
+        }
+
+        /* Columns that were NOT NULL with no default made a missing field fail the insert. */
+        foreach (['event', 'source', 'browser', 'platform', 'ip', 'city'] as $column) {
+            $wpdb->query("ALTER TABLE $table MODIFY $column VARCHAR(50) NOT NULL DEFAULT ''");
+        }
+
+        $indexes = $wpdb->get_col("SHOW INDEX FROM $table", 2);
+        foreach (['datetime' => 'datetime', 'event' => 'event', 'userid' => 'userid'] as $name => $column) {
+            if (!in_array($name, (array) $indexes, true)) {
+                $wpdb->query("ALTER TABLE $table ADD INDEX $name ($column)");
+            }
+        }
+
+        update_option('combo_store_activities_schema', self::ACTIVITIES_SCHEMA_VERSION, false);
     }
 
     const SHIPPING_SCHEMA_VERSION = 1;
@@ -291,17 +337,21 @@ class ComboStoreDatabase
 
         $sql_activities = "CREATE TABLE IF NOT EXISTS $table_activities (
                     id int(100) NOT NULL AUTO_INCREMENT,
-        			userid	bigint(20)		NOT NULL,
-        			event	VARCHAR( 50 )	DEFAULT NULL, 
-        			source	VARCHAR( 50 )	DEFAULT NULL, 
-        			value	VARCHAR( 50 )	DEFAULT NULL, 
-        			device	longtext	DEFAULT NULL, 
-        			browser	VARCHAR( 50 )	DEFAULT NULL, 
-        			platform	VARCHAR( 50 )	DEFAULT NULL, 
-        			ip	VARCHAR( 50 )	DEFAULT NULL, 
-        			city	VARCHAR( 50 )	DEFAULT NULL, 
-        			datetime  DATETIME NOT NULL,
-                    UNIQUE KEY id (id)
+                    userid bigint(20) NOT NULL DEFAULT 0,
+                    event VARCHAR(50) NOT NULL DEFAULT '',
+                    source VARCHAR(50) NOT NULL DEFAULT '',
+                    value TEXT NULL,
+                    device longtext NULL,
+                    browser VARCHAR(50) NOT NULL DEFAULT '',
+                    platform VARCHAR(50) NOT NULL DEFAULT '',
+                    ip VARCHAR(50) NOT NULL DEFAULT '',
+                    country VARCHAR(2) NOT NULL DEFAULT '',
+                    city VARCHAR(50) NOT NULL DEFAULT '',
+                    datetime DATETIME NOT NULL,
+                    UNIQUE KEY id (id),
+                    KEY datetime (datetime),
+                    KEY event (event),
+                    KEY userid (userid)
                 ) $charset_collate;";
 
 

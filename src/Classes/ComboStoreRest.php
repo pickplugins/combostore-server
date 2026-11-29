@@ -1031,6 +1031,33 @@ class ComboStoreRest
         );
         register_rest_route(
             'combo-store/v2',
+            '/get_media',
+            array(
+                'methods'  => 'POST',
+                'callback' => array($this, 'get_media'),
+                'permission_callback' => '__return_true',
+            )
+        );
+        register_rest_route(
+            'combo-store/v2',
+            '/update_media',
+            array(
+                'methods'  => 'POST',
+                'callback' => array($this, 'update_media'),
+                'permission_callback' => '__return_true',
+            )
+        );
+        register_rest_route(
+            'combo-store/v2',
+            '/save_media_edit',
+            array(
+                'methods'  => 'POST',
+                'callback' => array($this, 'save_media_edit'),
+                'permission_callback' => '__return_true',
+            )
+        );
+        register_rest_route(
+            'combo-store/v2',
             '/media_preview',
             array(
                 'methods'  => 'POST',
@@ -1314,6 +1341,16 @@ class ComboStoreRest
             array(
                 'methods'  => 'POST',
                 'callback' => array($this, 'update_delivery'),
+                'permission_callback' => '__return_true',
+            )
+        );
+        /* A delivery's status alone: what a rider may change on their own delivery. */
+        register_rest_route(
+            'combo-store/v2',
+            '/update_delivery_status',
+            array(
+                'methods'  => 'POST',
+                'callback' => array($this, 'update_delivery_status'),
                 'permission_callback' => '__return_true',
             )
         );
@@ -2423,6 +2460,59 @@ class ComboStoreRest
 
 
 
+    /**
+     * The visitor's IP for upload rate limits (Cloudflare header first, as
+     * the reCAPTCHA and Deals checks do).
+     */
+    private function upload_client_ip()
+    {
+        foreach (['HTTP_CF_CONNECTING_IP', 'REMOTE_ADDR'] as $key) {
+            $ip = isset($_SERVER[$key]) ? trim(wp_unslash($_SERVER[$key])) : '';
+            if ($ip !== '' && filter_var($ip, FILTER_VALIDATE_IP)) return $ip;
+        }
+        return '0.0.0.0';
+    }
+
+    /**
+     * Checks a receipt upload from a guest or customer (upload_media with
+     * purpose "receipt"): one JPEG/PNG/WebP/GIF/HEIC image or a PDF, up to
+     * 5 MB, and at most 10 per hour from one IP address.
+     *
+     * @return true|WP_Error
+     */
+    private function check_receipt_upload($file)
+    {
+        if (!empty($file['error'])) {
+            return new WP_Error('upload_error', 'The file did not upload completely, try again', array('status' => 400));
+        }
+        $size = (int) @filesize($file['tmp_name']);
+        if ($size <= 0 || $size > 5 * MB_IN_BYTES) {
+            return new WP_Error('too_large', 'The receipt must be an image or PDF under 5 MB', array('status' => 413));
+        }
+
+        /* The real content type, not what the browser claims. */
+        $allowed = [
+            'jpg|jpeg|jpe' => 'image/jpeg', 'png' => 'image/png', 'webp' => 'image/webp',
+            'gif' => 'image/gif', 'heic' => 'image/heic', 'pdf' => 'application/pdf',
+        ];
+        $check = wp_check_filetype_and_ext($file['tmp_name'], (string) ($file['name'] ?? ''), $allowed);
+        if (empty($check['type'])) {
+            return new WP_Error('bad_type', 'Upload the receipt as a JPG, PNG or WebP image, or a PDF', array('status' => 400));
+        }
+        if (strpos($check['type'], 'image/') === 0 && $check['type'] !== 'image/heic' && !@getimagesize($file['tmp_name'])) {
+            return new WP_Error('bad_type', 'That file is not a valid image', array('status' => 400));
+        }
+
+        $key = 'cstore_receipt_up_' . md5($this->upload_client_ip());
+        $count = (int) get_transient($key);
+        if ($count >= 10) {
+            return new WP_Error('rate_limited', 'Too many uploads - please try again in an hour', array('status' => 429));
+        }
+        set_transient($key, $count + 1, HOUR_IN_SECONDS);
+
+        return true;
+    }
+
     public function upload_media($request)
     {
 
@@ -2499,8 +2589,54 @@ class ComboStoreRest
             die(wp_json_encode($response));
         }
 
+        /*
+            Who may upload. This used to accept anyone, with no login at all.
+            - Store staff (valid dashboard token): any file type WordPress allows.
+            - Everyone else - guests and customers, or a stale token - only the
+              bank-transfer receipt at checkout (purpose "receipt"): one image
+              or PDF up to 5 MB, at most 10 per hour from one IP address. The
+              attachment is marked _cstore_receipt so staff can find it.
+        */
+        $is_staff = false;
+        $user_id = 0;
+        $header = trim((string) $request->get_header('Authorization'));
+        if ($header !== '' && !preg_match('/^Bearer\s*(null|undefined)?$/i', $header)) {
+            $auth = $this->license_request_user($request);
+            if (!is_wp_error($auth)) {
+                $is_staff = $auth['is_staff'];
+                $user_id = $auth['user']->ID;
+            }
+        }
+
+        if (empty($files_to_upload) || empty($files_to_upload['tmp_name']) || is_array($files_to_upload['tmp_name'])) {
+            return new WP_Error('no_file', 'Send one file in the "file" field', array('status' => 400));
+        }
+
+        $is_receipt = false;
+        if (!$is_staff) {
+            $purpose = isset($request['purpose']) ? sanitize_key($request['purpose']) : '';
+            if ($purpose !== 'receipt') {
+                return new WP_Error('forbidden', 'Sign in to the dashboard as store staff to upload files', array('status' => 401));
+            }
+
+            $limited = $this->check_receipt_upload($files_to_upload);
+            if (is_wp_error($limited)) return $limited;
+            $is_receipt = true;
+        }
 
         $response = upload_media_file($files_to_upload);
+        if (is_wp_error($response)) {
+            return new WP_Error($response->get_error_code(), $response->get_error_message(), array('status' => 400));
+        }
+
+        if ($is_receipt && !empty($response['id'])) {
+            update_post_meta($response['id'], '_cstore_receipt', 1);
+            update_post_meta($response['id'], '_cstore_receipt_from', [
+                'user' => $user_id,
+                'ip'   => $this->upload_client_ip(),
+                'date' => gmdate('c'),
+            ]);
+        }
 
 
 
@@ -3159,105 +3295,21 @@ class ComboStoreRest
      */
     public function get_activities($request)
     {
-        // $token = $request->get_header('Authorization');
+        /*
+            Staff only. The log holds every visitor's IP address and device,
+            and this answered anyone, with the sort order pasted into the SQL.
+        */
+        if (!$this->activity_staff($request)) {
+            return new WP_Error('forbidden', 'You cannot view activity.', array('status' => 403));
+        }
 
+        $args = [];
+        foreach (['paged', 'per_page', 'order', 'keyword', 'event', 'source', 'country', 'visitor', 'userid', 'product_id', 'from_date', 'to_date'] as $key) {
+            if (isset($request[$key])) $args[$key] = $request[$key];
+        }
 
-        // if (!$token) {
-        //     return new WP_Error('missing_token', 'Authorization token is required', array('status' => 401));
-        // }
-
-        // // Remove "Bearer " prefix if present
-        // $token = str_replace('Bearer ', '', $token);
-
-        // // Decode the token
-        // try {
-        //     $decoded_token = JWT::decode($token, new Key(JWT_AUTH_SECRET_KEY, 'HS256'));
-        // } catch (Exception $e) {
-        //     return new WP_Error('invalid_token', 'Invalid or expired token', array('status' => 401));
-        // }
-
-
-        // // Get user by ID
-        // // $user = get_user_by('id', $decoded_token->sub);
-
-
-
-        // $user_id = $decoded_token->sub ?? $decoded_token->user_id ?? $decoded_token->data->user->id ?? null;
-
-        // if (!$user_id) {
-        //     return new WP_Error('invalid_token', 'User ID not found in token', array('status' => 401));
-        // }
-
-
-
-        // $user = get_user_by('id', $user_id);
-
-        // if (!$user) {
-        //     return new WP_Error('user_not_found', 'User not found', array('status' => 404));
-        // }
-
-        // $user_id = 1;
-        // $isAdmin = true;
-        // $userRoles = isset($user->roles) ? $user->roles : [];
-        // $isAdmin = in_array('administrator', $userRoles) ? true : false;
-
-        $object     = isset($request['object']) ? sanitize_email($request['object']) : '';
-        $page     = isset($request['paged']) ? absint($request['paged']) : 1;
-        $per_page     = isset($request['per_page']) ? absint($request['per_page']) : 10;
-        $order     = isset($request['order']) ? sanitize_text_field($request['order']) : "DESC";
-
-        $page = ($page == 0) ? 1 : $page;
-
-
-        global $wpdb;
-
-        $prefix = $wpdb->prefix;
-
-        $table_orders = $prefix . 'cstore_activities';
-
-        $response = [];
-        $offset = ($page - 1) * $per_page;
-
-        $last_day = gmdate("Y-m-d");
-        $first_date = gmdate("Y-m-d", strtotime("7 days ago"));
-
-        //$entries = $wpdb->get_results("SELECT * FROM $table_orders WHERE datetime BETWEEN '$first_date' AND '$last_day' ORDER BY id $order limit $offset, $per_page");
-
-        $entries = $wpdb->get_results("SELECT * FROM $table_orders ORDER BY id $order limit $offset, $per_page");
-        $total = $wpdb->get_var("SELECT COUNT(`id`) FROM $table_orders");
-
-        // if ($isAdmin) {
-        //     $entries = $wpdb->get_results("SELECT * FROM $table_orders ORDER BY id $order limit $offset, $per_page");
-        //     $total = $wpdb->get_var("SELECT COUNT(`id`) FROM $table_orders");
-        // } else {
-        //     $entries = $wpdb->get_results("SELECT * FROM $table_orders WHERE userid='$user_id' ORDER BY id $order limit $offset, $per_page");
-        //     $total = $wpdb->get_var("SELECT COUNT(`id`) FROM $table_orders WHERE userid='$user_id'");
-        // }
-
-
-
-
-        $big = 999999999; // need an unlikely integer
-
-
-
-
-
-
-
-
-        // Fix the total count query by removing the per_page clause
-
-        // Calculate max pages
-        $max_pages = ceil($total / $per_page);
-
-        $response['total'] = $total;
-
-        $response['max_pages'] = $max_pages;
-        $response['posts'] = $entries;
-
-
-        die(wp_json_encode($response));
+        $ComboStoreActivitiy = new ComboStoreActivitiy();
+        die(wp_json_encode($ComboStoreActivitiy->query($args)));
     }
 
 
@@ -3606,6 +3658,12 @@ class ComboStoreRest
 
         $body_arr['isAdmin'] = $isAdmin;
         $body_arr['user_id'] = $user_id;
+
+        /* A supplier granted Purchases (Roles & Permissions) lists the purchases
+           made from them; never from the request body. */
+        $body_arr['supplier_scope'] = !$isAdmin
+            && in_array('supplier', (array) $userRoles, true)
+            && ComboStoreRolePermissions::granted('accounts', 'supplier');
 
         $ComboStorePurchases = new ComboStorePurchases();
         $response = $ComboStorePurchases->get_purchases($body_arr);
@@ -4036,54 +4094,64 @@ class ComboStoreRest
         // $userRoles = isset($user->roles) ? $user->roles : [];
         // $isAdmin = in_array('administrator', $userRoles) ? true : false;
 
-        $delivery_id     = isset($request['delivery_id']) ? sanitize_text_field($request['delivery_id']) : '';
-        $page     = isset($request['paged']) ? absint($request['paged']) : 1;
-        $per_page     = isset($request['per_page']) ? absint($request['per_page']) : 10;
-        $order     = isset($request['order']) ? sanitize_text_field($request['order']) : "DESC";
-
-        $page = ($page == 0) ? 1 : $page;
-
+        $delivery_id = isset($request['delivery_id']) ? absint($request['delivery_id']) : 0;
+        $page        = isset($request['paged']) ? max(1, absint($request['paged'])) : 1;
+        $per_page    = isset($request['per_page']) ? min(max(absint($request['per_page']), 1), 100) : 10;
+        /* delivery_id and order went into the SQL as sent. */
+        $order       = (isset($request['order']) && strtoupper($request['order']) === 'ASC') ? 'ASC' : 'DESC';
 
         global $wpdb;
-
-        $prefix = $wpdb->prefix;
-
-        $table_orders = $prefix . 'cstore_deliveries_trackings';
-
-        $response = [];
+        $table  = $wpdb->prefix . 'cstore_deliveries_trackings';
         $offset = ($page - 1) * $per_page;
 
-        $last_day = gmdate("Y-m-d");
-        $first_date = gmdate("Y-m-d", strtotime("7 days ago"));
+        $delivery = $delivery_id ? (new ComboStoreDeliveries())->get_delivery(0, $delivery_id) : null;
+        if (!is_array($delivery) || empty($delivery['id'])) {
+            die(wp_json_encode(['total' => 0, 'max_pages' => 0, 'posts' => []]));
+        }
 
-        //$entries = $wpdb->get_results("SELECT * FROM $table_orders WHERE datetime BETWEEN '$first_date' AND '$last_day' ORDER BY id $order limit $offset, $per_page");
+        /*
+            Who may read a delivery's tracking: the same as get_delivery. Any
+            signed-in user could read any delivery's history before.
+        */
+        $userRoles = (array) $user->roles;
+        $is_staff  = (bool) array_intersect(['administrator', 'store_manager', 'support_agent'], $userRoles);
+        $is_rider  = in_array('rider', $userRoles, true) && absint($delivery['rider_id'] ?? 0) === absint($user_id);
+        $is_owner  = absint($delivery['customer_id'] ?? 0) === absint($user_id);
+        if (!$is_staff && !$is_rider && !$is_owner) {
+            return new WP_Error('forbidden', 'You cannot view this delivery', array('status' => 403));
+        }
 
-        $entries = $wpdb->get_results("SELECT * FROM $table_orders WHERE delivery_id='$delivery_id' ORDER BY id $order limit $offset, $per_page");
-        $total = $wpdb->get_var("SELECT COUNT(`id`) FROM $table_orders WHERE delivery_id='$delivery_id'");
+        /*
+            Courier webhooks used to save their updates without the delivery
+            (delivery_id 0), so the Trackings tab never showed them. Those
+            rows are matched by the delivery's order; new ones carry the
+            delivery (ComboStoreDeliveries::insert_tracking).
+        */
+        $where  = '(delivery_id = %d OR (delivery_id = 0 AND order_id = %d))';
+        $params = [(int) $delivery['id'], absint($delivery['order_id'] ?? 0)];
 
+        $entries = $wpdb->get_results($wpdb->prepare(
+            "SELECT * FROM $table WHERE $where ORDER BY datetime $order, id $order LIMIT %d, %d",
+            array_merge($params, [$offset, $per_page])
+        ), ARRAY_A);
+        $total = (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(id) FROM $table WHERE $where", $params));
 
+        /*
+            source: "courier" for an update the courier's webhook sent (it has
+            the consignment), "manual" for one added from the dashboard.
+        */
+        $courier = (string) ($delivery['courier'] ?? '');
+        foreach ($entries as &$entry) {
+            $is_courier = trim((string) ($entry['consignment_id'] ?? '')) !== '';
+            $entry['source']  = $is_courier ? 'courier' : 'manual';
+            $entry['courier'] = $is_courier ? $courier : '';
+        }
+        unset($entry);
 
-
-        $big = 999999999; // need an unlikely integer
-
-
-
-
-
-
-
-
-        // Fix the total count query by removing the per_page clause
-
-        // Calculate max pages
-        $max_pages = ceil($total / $per_page);
-
+        $response = [];
         $response['total'] = $total;
-
-        $response['max_pages'] = $max_pages;
+        $response['max_pages'] = (int) ceil($total / $per_page);
         $response['posts'] = $entries;
-
-
         die(wp_json_encode($response));
     }
 
@@ -4606,6 +4674,287 @@ class ComboStoreRest
         $response['posts'] = $posts;
 
         die(wp_json_encode($response));
+    }
+
+
+    /**
+     * One media item with everything the dashboard's edit screen shows (staff).
+     *
+     * Body: { id }. Response: { success, media: { id, title, alt, caption,
+     * description, slug, src, mime, file_name, file_size, width, height, date,
+     * modified, author, parent, restricted } }.
+     *
+     * @param WP_REST_Request $request Post data.
+     */
+    public function get_media($request)
+    {
+        $auth = $this->license_request_user($request);
+        if (is_wp_error($auth)) return $auth;
+        if (!$auth['is_staff']) {
+            return new WP_Error('forbidden', 'Only store staff can edit media', array('status' => 403));
+        }
+
+        $id = isset($request['id']) ? absint($request['id']) : 0;
+        $post = $id ? get_post($id) : null;
+        if (!$post || $post->post_type !== 'attachment') {
+            return new WP_Error('not_found', 'Media not found', array('status' => 404));
+        }
+
+        die(wp_json_encode(['success' => true, 'media' => $this->media_details($post)]));
+    }
+
+
+    /**
+     * Save a media item's title, alt text, caption and description (staff).
+     * The file itself is not changed.
+     *
+     * Body: { id, title?, alt?, caption?, description? } - only the fields sent
+     * are changed. Response: { success, message, media }.
+     *
+     * @param WP_REST_Request $request Post data.
+     */
+    public function update_media($request)
+    {
+        $auth = $this->license_request_user($request);
+        if (is_wp_error($auth)) return $auth;
+        if (!$auth['is_staff']) {
+            return new WP_Error('forbidden', 'Only store staff can edit media', array('status' => 403));
+        }
+
+        $id = isset($request['id']) ? absint($request['id']) : 0;
+        $post = $id ? get_post($id) : null;
+        if (!$post || $post->post_type !== 'attachment') {
+            return new WP_Error('not_found', 'Media not found', array('status' => 404));
+        }
+
+        $update = ['ID' => $id];
+        if (isset($request['title'])) {
+            $update['post_title'] = sanitize_text_field($request['title']);
+        }
+        if (isset($request['caption'])) {
+            $update['post_excerpt'] = wp_kses_post($request['caption']);
+        }
+        if (isset($request['description'])) {
+            $update['post_content'] = wp_kses_post($request['description']);
+        }
+
+        if (count($update) > 1) {
+            $result = wp_update_post(wp_slash($update), true);
+            if (is_wp_error($result)) {
+                die(wp_json_encode(['success' => false, 'message' => $result->get_error_message()]));
+            }
+        }
+
+        if (isset($request['alt'])) {
+            $alt = sanitize_text_field($request['alt']);
+            if ($alt === '') {
+                delete_post_meta($id, '_wp_attachment_image_alt');
+            } else {
+                update_post_meta($id, '_wp_attachment_image_alt', wp_slash($alt));
+            }
+        }
+
+        die(wp_json_encode([
+            'success' => true,
+            'message' => 'Media updated',
+            'media'   => $this->media_details(get_post($id)),
+        ]));
+    }
+
+
+    /**
+     * Save an image made in the dashboard's image editor (staff).
+     *
+     * Body: { id, mode: "copy" | "replace", image (base64, a data: URL is
+     * fine), mime: image/jpeg | image/png | image/webp }.
+     *
+     * - copy: a new attachment next to the original ("<name>-edited.<ext>"),
+     *   with the original's alt text, caption and description. The original
+     *   is not touched.
+     * - replace: the original file is overwritten in place - same path, same
+     *   URL, so products using it show the edit. The previous file is kept as
+     *   "<name>-backup-<date>.<ext>" (the last 5, listed in the
+     *   _cstore_edit_backups meta) and the thumbnails are regenerated. The
+     *   format must stay the original's, or the URL would change.
+     *
+     * Restricted (secure) files are refused: they are downloads, not images
+     * shown on the store, and the editor cannot load them.
+     *
+     * Response: { success, mode, media } - media is the saved attachment.
+     *
+     * @param WP_REST_Request $request Post data.
+     */
+    public function save_media_edit($request)
+    {
+        $auth = $this->license_request_user($request);
+        if (is_wp_error($auth)) return $auth;
+        if (!$auth['is_staff']) {
+            return new WP_Error('forbidden', 'Only store staff can edit media', array('status' => 403));
+        }
+
+        $id = isset($request['id']) ? absint($request['id']) : 0;
+        $post = $id ? get_post($id) : null;
+        if (!$post || $post->post_type !== 'attachment') {
+            return new WP_Error('not_found', 'Media not found', array('status' => 404));
+        }
+        if (get_post_meta($id, '_combostore_secure', true)) {
+            return new WP_Error('restricted', 'Restricted files cannot be edited', array('status' => 400));
+        }
+
+        $mode = isset($request['mode']) ? sanitize_key($request['mode']) : '';
+        if (!in_array($mode, ['copy', 'replace'], true)) {
+            return new WP_Error('bad_mode', 'mode must be "copy" or "replace"', array('status' => 400));
+        }
+
+        $extensions = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp'];
+        $mime = isset($request['mime']) ? strtolower(sanitize_text_field($request['mime'])) : '';
+        if (!isset($extensions[$mime])) {
+            return new WP_Error('bad_type', 'Only JPEG, PNG and WebP can be saved', array('status' => 400));
+        }
+
+        $data = (string) ($request['image'] ?? '');
+        if (strpos($data, 'base64,') !== false) {
+            $data = substr($data, strpos($data, 'base64,') + 7);
+        }
+        $bytes = base64_decode($data, true);
+        if ($bytes === false || $bytes === '') {
+            return new WP_Error('bad_image', 'The image data could not be read', array('status' => 400));
+        }
+        if (strlen($bytes) > 20 * MB_IN_BYTES) {
+            return new WP_Error('too_large', 'The edited image is over 20 MB', array('status' => 413));
+        }
+
+        /* What was sent must really be an image of the type it claims. */
+        $info = @getimagesizefromstring($bytes);
+        if (!$info || ($info['mime'] ?? '') !== $mime) {
+            return new WP_Error('bad_image', 'The data is not a valid ' . $extensions[$mime] . ' image', array('status' => 400));
+        }
+
+        $file = get_attached_file($id);
+        if (!$file || !file_exists($file)) {
+            return new WP_Error('file_missing', 'The original file is missing', array('status' => 404));
+        }
+        $dir = dirname($file);
+
+        if (!function_exists('wp_generate_attachment_metadata')) {
+            require_once ABSPATH . 'wp-admin/includes/image.php';
+        }
+
+        /* Keep the saved file's name: WordPress would otherwise rename an
+           image over 2560px to "-scaled" and point the attachment at that. */
+        add_filter('big_image_size_threshold', '__return_false');
+
+        if ($mode === 'copy') {
+            $base = pathinfo($file, PATHINFO_FILENAME);
+            $base = preg_replace('/-(scaled|edited(-\d+)?)$/', '', $base);
+            $new_file = $dir . '/' . wp_unique_filename($dir, $base . '-edited.' . $extensions[$mime]);
+
+            if (file_put_contents($new_file, $bytes) === false) {
+                remove_filter('big_image_size_threshold', '__return_false');
+                return new WP_Error('write_failed', 'Could not write the file', array('status' => 500));
+            }
+
+            $new_id = wp_insert_attachment([
+                'post_author'    => $auth['user']->ID,
+                'post_title'     => $post->post_title . ' (edited)',
+                'post_content'   => $post->post_content,
+                'post_excerpt'   => $post->post_excerpt,
+                'post_mime_type' => $mime,
+                'post_status'    => 'inherit',
+            ], $new_file, 0, true);
+
+            if (is_wp_error($new_id)) {
+                @unlink($new_file);
+                remove_filter('big_image_size_threshold', '__return_false');
+                return new WP_Error('insert_failed', $new_id->get_error_message(), array('status' => 500));
+            }
+
+            $alt = get_post_meta($id, '_wp_attachment_image_alt', true);
+            if ($alt !== '') update_post_meta($new_id, '_wp_attachment_image_alt', wp_slash($alt));
+
+            wp_update_attachment_metadata($new_id, wp_generate_attachment_metadata($new_id, $new_file));
+            remove_filter('big_image_size_threshold', '__return_false');
+
+            die(wp_json_encode(['success' => true, 'mode' => 'copy', 'media' => $this->media_details(get_post($new_id))]));
+        }
+
+        /* replace */
+        if ($post->post_mime_type !== $mime) {
+            remove_filter('big_image_size_threshold', '__return_false');
+            return new WP_Error('type_change', 'Replace keeps the original format (' . $post->post_mime_type . ') so its URL does not change', array('status' => 400));
+        }
+
+        $uploads = wp_get_upload_dir();
+        $name = pathinfo($file, PATHINFO_FILENAME);
+        $ext = pathinfo($file, PATHINFO_EXTENSION);
+        $backup = $dir . '/' . wp_unique_filename($dir, $name . '-backup-' . gmdate('Ymd-His') . '.' . $ext);
+        if (!@copy($file, $backup)) {
+            remove_filter('big_image_size_threshold', '__return_false');
+            return new WP_Error('backup_failed', 'Could not back up the original, nothing was changed', array('status' => 500));
+        }
+
+        $backups = get_post_meta($id, '_cstore_edit_backups', true);
+        $backups = is_array($backups) ? $backups : [];
+        $backups[] = ['file' => _wp_relative_upload_path($backup), 'date' => gmdate('c'), 'user' => $auth['user']->ID];
+        while (count($backups) > 5) {
+            $old = array_shift($backups);
+            if (!empty($old['file'])) wp_delete_file(trailingslashit($uploads['basedir']) . $old['file']);
+        }
+        update_post_meta($id, '_cstore_edit_backups', $backups);
+
+        /* The old thumbnails are regenerated from the new file below. */
+        $meta = wp_get_attachment_metadata($id);
+        if (!empty($meta['sizes']) && is_array($meta['sizes'])) {
+            foreach ($meta['sizes'] as $size) {
+                if (!empty($size['file'])) wp_delete_file($dir . '/' . $size['file']);
+            }
+        }
+
+        if (file_put_contents($file, $bytes) === false) {
+            @copy($backup, $file);
+            remove_filter('big_image_size_threshold', '__return_false');
+            return new WP_Error('write_failed', 'Could not write the file; the original was restored', array('status' => 500));
+        }
+
+        wp_update_attachment_metadata($id, wp_generate_attachment_metadata($id, $file));
+        remove_filter('big_image_size_threshold', '__return_false');
+        wp_update_post(['ID' => $id]); /* bumps the modified date */
+
+        die(wp_json_encode(['success' => true, 'mode' => 'replace', 'media' => $this->media_details(get_post($id))]));
+    }
+
+
+    /**
+     * The fields get_media and update_media return for one attachment.
+     */
+    private function media_details($post)
+    {
+        $id = $post->ID;
+        $file = get_attached_file($id);
+        $meta = wp_get_attachment_metadata($id);
+        $author = get_userdata($post->post_author);
+        $parent = $post->post_parent ? get_post($post->post_parent) : null;
+
+        return [
+            'id'          => $id,
+            'title'       => $post->post_title,
+            'alt'         => (string) get_post_meta($id, '_wp_attachment_image_alt', true),
+            'caption'     => $post->post_excerpt,
+            'description' => $post->post_content,
+            'slug'        => $post->post_name,
+            'src'         => wp_get_attachment_url($id),
+            'mime'        => $post->post_mime_type,
+            'file_name'   => $file ? wp_basename($file) : '',
+            'file_size'   => ($file && file_exists($file)) ? (int) filesize($file) : (int) ($meta['filesize'] ?? 0),
+            'width'       => (int) ($meta['width'] ?? 0),
+            'height'      => (int) ($meta['height'] ?? 0),
+            'date'        => get_post_time('c', true, $post),
+            'modified'    => get_post_modified_time('c', true, $post),
+            'author'      => $author ? ['id' => $author->ID, 'name' => $author->display_name] : null,
+            'parent'      => $parent ? ['id' => $parent->ID, 'title' => $parent->post_title, 'type' => $parent->post_type] : null,
+            /* Its src returns 403; the dashboard shows it through media_preview. */
+            'restricted'  => (bool) get_post_meta($id, '_combostore_secure', true),
+        ];
     }
 
 
@@ -5909,6 +6258,12 @@ class ComboStoreRest
      */
     public function add_term($request)
     {
+        /* Any caller, signed in or not, could create product terms. */
+        $staff = $this->require_term_staff($request);
+        if (is_wp_error($staff)) {
+            return $staff;
+        }
+
         // $token = $request->get_header('Authorization');
 
 
@@ -6005,6 +6360,12 @@ class ComboStoreRest
      */
     public function delete_terms($request)
     {
+        /* Any signed-in user (a customer too) could delete product terms. */
+        $staff = $this->require_term_staff($request);
+        if (is_wp_error($staff)) {
+            return $staff;
+        }
+
         $token = $request->get_header('Authorization');
 
 
@@ -6245,6 +6606,12 @@ class ComboStoreRest
      */
     public function update_term($request)
     {
+        /* Any caller, signed in or not, could edit product terms. */
+        $staff = $this->require_term_staff($request);
+        if (is_wp_error($staff)) {
+            return $staff;
+        }
+
         // $token = $request->get_header('Authorization');
 
 
@@ -11002,6 +11369,25 @@ class ComboStoreRest
         return is_array($value) ? array_values($value) : [];
     }
 
+    /**
+     * Categories, tags, brands, badges and attributes: administrators and
+     * store managers only (add_term, update_term, delete_terms).
+     */
+    private function require_term_staff($request)
+    {
+        $user = $this->get_ticket_user($request);
+
+        if (is_wp_error($user)) {
+            return $user;
+        }
+
+        if (!array_intersect(['administrator', 'store_manager'], (array) $user->roles)) {
+            return new WP_Error('forbidden', 'You are not allowed to manage categories, tags, brands, badges or attributes', array('status' => 403));
+        }
+
+        return $user;
+    }
+
     private function require_coupon_staff($request)
     {
         $user = $this->get_ticket_user($request);
@@ -11867,6 +12253,7 @@ class ComboStoreRest
 
         $featured = $request->get_param('featured');
 
+        error_log("featured:$featured");
 
         $categoryIds = [];
         foreach ($categories as $category) {
@@ -12303,6 +12690,44 @@ class ComboStoreRest
      * "8801711000000", "01711000000" and "01711-000000" are the same number.
      * Shorter numbers keep every digit. "" when there are none.
      */
+    /**
+     * Why a checkout phone is not a phone number, or '' when it is.
+     * 7-15 digits, optional leading +, only spaces - . ( ) between; written
+     * the Bangladeshi way (01, 880, +880) it must be a real BD mobile
+     * (01[3-9] + 8 digits). Mirrors checkoutPhoneError in CheckoutView.jsx.
+     */
+    private function checkout_phone_error($phone)
+    {
+        $raw = is_scalar($phone) ? trim((string) $phone) : '';
+
+        if ($raw === '') {
+            return 'Phone number is empty';
+        }
+
+        if (!preg_match('/^\+?[\d\s\-().]+$/', $raw)) {
+            return 'Enter a phone number using digits only (e.g. 01XXXXXXXXX).';
+        }
+
+        $digits = preg_replace('/\D+/', '', $raw);
+
+        if (strlen($digits) < 7 || strlen($digits) > 15) {
+            return 'Enter a valid phone number (e.g. 01XXXXXXXXX).';
+        }
+
+        $bd_local = null;
+        if (strpos($digits, '880') === 0) {
+            $bd_local = '0' . substr($digits, 3);
+        } elseif (strpos($digits, '01') === 0) {
+            $bd_local = $digits;
+        }
+
+        if ($bd_local !== null && !preg_match('/^01[3-9]\d{8}$/', $bd_local)) {
+            return 'Enter a valid 11-digit mobile number (01XXXXXXXXX).';
+        }
+
+        return '';
+    }
+
     private function normalize_order_phone($phone)
     {
         $digits = preg_replace('/\D+/', '', (string) $phone);
@@ -12526,6 +12951,29 @@ class ComboStoreRest
         }
 
         /*
+            Phone check: the checkout only used to test for an empty field, so
+            an email address or any text was accepted as the phone. Same rule
+            as checkoutPhoneError in CheckoutView.jsx. Skipped for staff
+            (dashboard orders) and "incomplete" captures, like the MOQ check.
+        */
+        if ($order_status !== 'incomplete' && !$is_staff) {
+            $phone_error = $this->checkout_phone_error($body_arr['billing_phone'] ?? '');
+
+            if ($phone_error === '' && isset($body_arr['shipping_phone']) && trim((string) $body_arr['shipping_phone']) !== '') {
+                $shipping_error = $this->checkout_phone_error($body_arr['shipping_phone']);
+                $phone_error = $shipping_error !== '' ? 'Shipping phone: ' . $shipping_error : '';
+            }
+
+            if ($phone_error !== '') {
+                die(wp_json_encode(array(
+                    'status'  => 'failed',
+                    'code'    => 'invalid_phone',
+                    'message' => $phone_error,
+                )));
+            }
+        }
+
+        /*
             Fraud Checker extension checks (Dashboard -> Store -> Fraud Checker).
             Skipped for "incomplete" orders and for staff, like the MOQ check.
         */
@@ -12603,9 +13051,76 @@ class ComboStoreRest
                     )));
                 }
             }
+
+            /*
+                Mobile fraud score: refuse when the phone's courier delivery
+                success ratio is below `score` (0-100). Fails open - a lookup
+                that errors, times out or is not configured lets the order
+                through, and so does a number with no delivery history (a new
+                customer is not a bad one). A score of 0 or blank is not set.
+
+                Pathao rating: refuse when Pathao rates the number
+                `fraud_customer`, whatever the score and service - checked
+                whenever the Pathao login is saved, reusing the score check's
+                Pathao answer when it asked. Also fails open.
+            */
+            if ($this->fraud_check_enabled($fraud_config, 'mobilefraudcheck')) {
+                $min_score = isset($fraud_config['mobilefraudcheck']['score']) ? floatval($fraud_config['mobilefraudcheck']['score']) : 0;
+                $order_phone = !empty($body_arr['billing_phone']) ? $body_arr['billing_phone'] : (isset($body_arr['shipping_phone']) ? $body_arr['shipping_phone'] : '');
+                $refusal = 'We could not accept this order for this phone number. Please contact us to complete your order.';
+
+                if ($order_phone !== '') {
+                    if ($min_score > 0) {
+                        $service = isset($fraud_config['mobilefraudcheck']['service']) ? $fraud_config['mobilefraudcheck']['service'] : '';
+                        $score = $this->checkout_phone_score($order_phone, $service);
+
+                        if ($score && $score['total'] > 0 && $score['ratio'] < $min_score) {
+                            die(wp_json_encode(array(
+                                'status'  => 'failed',
+                                'code'    => 'phone_fraud_score',
+                                'message' => $refusal,
+                            )));
+                        }
+                    }
+
+                    if (isset($this->courier_fraud_seen['pathao'])) {
+                        $pathao = $this->courier_fraud_seen['pathao'];
+                    } else {
+                        $pathao = $this->own_courier_fraud_checks($order_phone, ['pathao'], false, 6, 10)['pathao'] ?? null;
+                    }
+
+                    if (!empty($pathao['success']) && ($pathao['rating'] ?? '') === 'fraud_customer') {
+                        die(wp_json_encode(array(
+                            'status'  => 'failed',
+                            'code'    => 'phone_fraud_rating',
+                            'message' => $refusal,
+                        )));
+                    }
+                }
+            }
         }
 
-        $order_response = $ComboStoreOrders->create_order($body_arr);
+        /*
+            The address the order came from, saved as meta.customer_ip. Taken
+            from the request, never the body. Staff creating an order from the
+            dashboard are not the customer, so their address is not recorded.
+        */
+        $order_context = [];
+        if (!$is_staff) {
+            $located = class_exists('ComboStore\Classes\ComboStoreGeoIp') ? ComboStoreGeoIp::request_country() : ['ip' => $_SERVER['REMOTE_ADDR'] ?? '', 'country' => '', 'source' => 'none'];
+            $order_ip = filter_var($located['ip'] ?? '', FILTER_VALIDATE_IP) ? $located['ip'] : '';
+            if ($order_ip !== '') {
+                $order_context['customer_ip'] = [
+                    'ip'          => $order_ip,
+                    'country'     => preg_match('/^[A-Z]{2}$/', (string) ($located['country'] ?? '')) ? $located['country'] : '',
+                    'source'      => sanitize_key($located['source'] ?? ''),
+                    'user_agent'  => substr(sanitize_text_field(wp_unslash($_SERVER['HTTP_USER_AGENT'] ?? '')), 0, 255),
+                    'recorded_at' => current_time('mysql'),
+                ];
+            }
+        }
+
+        $order_response = $ComboStoreOrders->create_order($body_arr, $order_context);
         $order_id = isset($order_response['order_id']) ? $order_response['order_id'] : 0;
         $order_hash = isset($order_response['order_hash']) ? $order_response['order_hash'] : "";
 
@@ -12624,6 +13139,150 @@ class ComboStoreRest
 
         die(wp_json_encode($response));
     }
+    /**
+     * A phone's courier delivery record for the checkout fraud score:
+     * ['total' => parcels, 'ratio' => success % 0-100, 'source' => ..], or
+     * null when no lookup answered (the caller then allows the order).
+     *
+     * `steadfast` asks Steadfast only; `couriers` asks every set-up courier
+     * account (Steadfast, Pathao, RedX, Paperfly, Carry Bee) and adds their parcels up.
+     * `bdcourier` (the default) and `fraudchecker` use that service's
+     * all-courier totals and fall back to the courier accounts when it is
+     * not set up or fails. Timeouts are kept short because the customer is
+     * waiting on the order button.
+     */
+    private function checkout_phone_score($phone, $service)
+    {
+        if ($service === 'steadfast' || $service === 'couriers') {
+            // straight to the courier accounts below
+        } elseif ($service === 'fraudchecker') {
+            $fcl = new FraudCheckerLink();
+
+            if ($fcl->available()) {
+                $fc = $fcl->check($phone, false, 8);
+
+                if (!empty($fc['success'])) {
+                    return ['total' => (int) $fc['total_parcel'], 'ratio' => (float) $fc['success_ratio'], 'source' => 'fraudchecker'];
+                }
+            }
+        } else {
+            $settings = get_option('combo_store_settings');
+            $api_key = $settings['apiKeys']['bdcourier']['key'] ?? '';
+
+            if ($api_key && $service !== 'fraudchecker') {
+                $res = wp_remote_post('https://api.bdcourier.com/courier-check', [
+                    'timeout' => 8,
+                    'headers' => [
+                        'Content-Type'  => 'application/json',
+                        'Authorization' => 'Bearer ' . $api_key,
+                    ],
+                    'body' => wp_json_encode(['phone' => $phone]),
+                ]);
+
+                if (!is_wp_error($res) && (int) wp_remote_retrieve_response_code($res) === 200) {
+                    $body = json_decode(wp_remote_retrieve_body($res), true);
+                    $list = is_array($body) ? ($body['data'] ?? $body['courierData'] ?? null) : null;
+                    $summary = is_array($list) && isset($list['summary']) && is_array($list['summary']) ? $list['summary'] : null;
+
+                    if ($summary && isset($summary['total_parcel']) && is_numeric($summary['total_parcel'])) {
+                        $total = (int) $summary['total_parcel'];
+                        $success = isset($summary['success_parcel']) && is_numeric($summary['success_parcel']) ? (int) $summary['success_parcel'] : 0;
+                        $ratio = isset($summary['success_ratio']) && is_numeric($summary['success_ratio'])
+                            ? (float) $summary['success_ratio']
+                            : ($total > 0 ? $success / $total * 100 : 0);
+
+                        return ['total' => $total, 'ratio' => $ratio, 'source' => 'bdcourier'];
+                    }
+                }
+            }
+        }
+
+        $ids = $service === 'steadfast' ? ['steadfast'] : ['steadfast', 'pathao', 'redx', 'paperfly', 'carrybee'];
+        $total = $success = 0;
+        $sources = [];
+
+        foreach ($this->own_courier_fraud_checks($phone, $ids, false, 6, 20) as $id => $result) {
+            /* Only real counts score; a Pathao rating alone does not.
+               Steadfast results always carry counts (no has_counts key). */
+            if (!empty($result['success']) && ($result['has_counts'] ?? true)) {
+                $total += (int) $result['total_parcel'];
+                $success += (int) $result['success_parcel'];
+                $sources[] = $id;
+            }
+        }
+
+        if (!$sources) {
+            return null;
+        }
+
+        return ['total' => $total, 'ratio' => $total > 0 ? $success / $total * 100 : 0, 'source' => implode('+', $sources)];
+    }
+
+    /**
+     * Run the delivery-history lookups of the store's own courier accounts
+     * that are set up, in order, each with its own cache.
+     *
+     * @param string[] $ids      Any of steadfast, pathao, redx, paperfly, carrybee.
+     * @param int|null $timeout  Seconds per request (null: each class's default).
+     * @param int|null $budget   Stop starting new couriers after this many seconds.
+     * @return array id => result (SteadfastCourier::fraud_check shape); couriers
+     *               that are not set up are left out.
+     */
+    private function own_courier_fraud_checks($phone, $ids, $force = false, $timeout = null, $budget = null)
+    {
+        $started = microtime(true);
+        $out = [];
+
+        foreach ($ids as $id) {
+            if ($budget && microtime(true) - $started > $budget - 2) {
+                break;
+            }
+
+            if ($id === 'steadfast') {
+                $courier = new SteadfastCourier();
+            } elseif ($id === 'pathao') {
+                $courier = new PathaoCourier();
+            } elseif ($id === 'redx') {
+                $courier = new RedxCourier();
+            } elseif ($id === 'paperfly') {
+                $courier = new PaperflyCourier();
+            } elseif ($id === 'carrybee') {
+                $courier = new CarrybeeCourier();
+            } else {
+                continue;
+            }
+
+            if (!$courier->fraud_check_available()) {
+                continue;
+            }
+
+            if ($timeout) {
+                /* Each courier's own limit is ~2.5 x the request timeout;
+                   shrink it so the last courier still ends within $budget. */
+                $seconds = $timeout;
+                if ($budget) {
+                    $seconds = min($timeout, (int) floor(($budget - (microtime(true) - $started)) / 2.5));
+                }
+                $courier->set_request_timeout(max(2, $seconds));
+            }
+
+            try {
+                $out[$id] = $courier->fraud_check($phone, $force);
+            } catch (\Throwable $e) {
+                $out[$id] = ['success' => false, 'message' => ucfirst($id) . ': ' . $e->getMessage()];
+            }
+
+            /* Remembered for this request, so the checkout's Pathao rating
+               check does not ask (or wait on a failing) Pathao twice. */
+            $this->courier_fraud_seen[$id] = $out[$id];
+        }
+
+        return $out;
+    }
+
+    /** Courier lookup results already made in this request, by courier id. */
+    private $courier_fraud_seen = [];
+
     /**
      * The dashboard's JWT, for the PayPal routes that are admin work.
      *
@@ -13832,8 +14491,7 @@ class ComboStoreRest
 
         $body_arr = json_decode($body, true);
 
-        error_log($body);
-
+        /* The body is not logged: it carries every gateway secret and API key. */
 
         $response = [];
 
@@ -13869,6 +14527,21 @@ class ComboStoreRest
         }
 
         $merged = array_replace($current, $body_arr);
+
+        /*
+            Roles & Permissions is administrator-only: a store manager can save
+            the other settings, but must not be able to give back what the
+            matrix took from their own role. What is stored is sanitized.
+        */
+        if (array_key_exists(ComboStoreRolePermissions::SETTING, $body_arr)) {
+            if (in_array('administrator', $roles, true)) {
+                $merged[ComboStoreRolePermissions::SETTING] = ComboStoreRolePermissions::sanitize($body_arr[ComboStoreRolePermissions::SETTING]);
+            } elseif (array_key_exists(ComboStoreRolePermissions::SETTING, $current)) {
+                $merged[ComboStoreRolePermissions::SETTING] = $current[ComboStoreRolePermissions::SETTING];
+            } else {
+                unset($merged[ComboStoreRolePermissions::SETTING]);
+            }
+        }
 
         /* update_option() returns false when nothing changed; that is still a successful save. */
         $status = ($merged === $current) ? true : update_option('combo_store_settings', $merged);
@@ -14938,23 +15611,43 @@ class ComboStoreRest
 
         $body = $request->get_body();
         $body_arr = json_decode($body, true);
+        if (!is_array($body_arr)) $body_arr = [];
 
+        /*
+            Any signed-in user, a customer too, could rewrite any delivery: its
+            status, courier, tracking and rider. Staff who work with orders may
+            change any; a rider only a delivery assigned to them (as before,
+            for anything that already saves this way); anyone else, nothing.
+        */
+        $requester = get_user_by('id', $user_id);
+        $roles = $requester ? (array) $requester->roles : [];
+        /* Also the status before the save, for cstore_delivery_status_changed below. */
+        $current = (new ComboStoreDeliveries())->get_delivery(0, absint($body_arr['id'] ?? 0));
+        if (!array_intersect(['administrator', 'store_manager', 'support_agent'], $roles)) {
+            $own = in_array('rider', $roles, true) && is_array($current) && absint($current['rider_id'] ?? 0) === absint($user_id);
+            if (!$own) {
+                return new WP_Error('forbidden', 'You cannot change this delivery', array('status' => 403));
+            }
+        }
 
         // $user_id = 1;
-
-
         $response = [];
-
         $gmt_offset = get_option('gmt_offset');
         $datetime = gmdate('Y-m-d H:i:s', strtotime('+' . $gmt_offset . ' hour'));
-
-
-
         $ComboStoreDeliveries = new ComboStoreDeliveries();
-
-
         $_response = $ComboStoreDeliveries->update_delivery($body_arr);
 
+        /*
+            The same event update_delivery_status fires, so a status changed
+            from the order's Delivery tab is noted too. Only for a real change
+            to a status: this save writes every column, and an empty status
+            here means the body did not carry one.
+        */
+        $old_status = is_array($current) ? (string) ($current['status'] ?? '') : '';
+        $new_status = sanitize_text_field($body_arr['status'] ?? '');
+        if ($_response && is_array($current) && !empty($current['id']) && $new_status !== '' && $new_status !== $old_status) {
+            do_action('cstore_delivery_status_changed', absint($current['id']), $new_status, $old_status, (int) $user_id);
+        }
 
         if ($_response) {
             $response['status'] = "success";
@@ -14976,6 +15669,93 @@ class ComboStoreRest
      * @since 1.0.0
      * @param WP_REST_Request $request Post data.
      */
+    /**
+     * Change a delivery's status, and nothing else.
+     *
+     * update_delivery writes every column it is given, and blanks the ones it
+     * is not, so a status change through it needs the whole delivery. This
+     * changes the status alone. Staff may set any known status; a rider only
+     * the statuses of their own round, on a delivery assigned to them.
+     *
+     * Body: { id, status }. Answers { status, message, delivery }.
+     */
+    public function update_delivery_status($request)
+    {
+        $token = $request->get_header('Authorization');
+        if (!$token) {
+            return new WP_Error('missing_token', 'Authorization token is required', array('status' => 401));
+        }
+        try {
+            $decoded_token = JWT::decode(str_replace('Bearer ', '', $token), new Key(JWT_AUTH_SECRET_KEY, 'HS256'));
+        } catch (Exception $e) {
+            return new WP_Error('invalid_token', 'Invalid or expired token', array('status' => 401));
+        }
+        $user_id = $decoded_token->sub ?? $decoded_token->user_id ?? $decoded_token->data->user->id ?? null;
+        $user = $user_id ? get_user_by('id', $user_id) : null;
+        if (!$user) {
+            return new WP_Error('invalid_token', 'User not found', array('status' => 401));
+        }
+        $roles = (array) $user->roles;
+
+        $body = json_decode($request->get_body(), true);
+        if (!is_array($body)) $body = [];
+        $id     = absint($body['id'] ?? 0);
+        $status = sanitize_key($body['status'] ?? '');
+
+        $staff_statuses = [
+            'pending',
+            'started',
+            'in_review',
+            'hold',
+            'paused',
+            'resumed',
+            'in_transit',
+            'delivered',
+            'partial_delivered',
+            'delivered_approval_pending',
+            'partial_delivered_approval_pending',
+            'cancelled_approval_pending',
+            'returned',
+            'cancelled',
+        ];
+        /* Keep in step with RIDER_DELIVERY_STATUSES in the dashboard's deliveryUi.js. */
+        $rider_statuses = ['started', 'in_transit', 'hold', 'delivered', 'partial_delivered', 'returned'];
+
+        $Deliveries = new ComboStoreDeliveries();
+        $delivery = $id ? $Deliveries->get_delivery(0, $id) : null;
+        if (!is_array($delivery) || empty($delivery['id'])) {
+            return new WP_Error('not_found', 'Delivery not found', array('status' => 404));
+        }
+
+        $is_staff = (bool) array_intersect(['administrator', 'store_manager', 'support_agent'], $roles);
+        $is_rider = in_array('rider', $roles, true) && absint($delivery['rider_id'] ?? 0) === absint($user_id);
+
+        if (!$is_staff && !$is_rider) {
+            return new WP_Error('forbidden', 'You cannot change this delivery', array('status' => 403));
+        }
+
+        $allowed = $is_staff ? $staff_statuses : $rider_statuses;
+        if (!in_array($status, $allowed, true)) {
+            return new WP_Error('invalid_status', 'That status cannot be set here.', array('status' => 400));
+        }
+
+        global $wpdb;
+        $updated = $wpdb->update($wpdb->prefix . 'cstore_deliveries', ['status' => $status], ['id' => $id], ['%s'], ['%d']);
+        if ($updated === false) {
+            return new WP_Error('db_error', 'The status could not be saved.', array('status' => 500));
+        }
+
+        /* For anything that follows delivery progress. */
+        do_action('cstore_delivery_status_changed', $id, $status, $delivery['status'] ?? '', (int) $user_id);
+
+        $delivery['status'] = $status;
+        return rest_ensure_response([
+            'status'   => 'success',
+            'message'  => 'Delivery status updated.',
+            'delivery' => $delivery,
+        ]);
+    }
+
     public function delete_subscriptions($request)
     {
 
@@ -15056,72 +15836,31 @@ class ComboStoreRest
      */
     public function delete_activities($request)
     {
-
-
-        $token = $request->get_header('Authorization');
-
-
-        if (!$token) {
-            return new WP_Error('missing_token', 'Authorization token is required', array('status' => 401));
+        /* Any signed-in user, a customer too, could clear the log. */
+        if (!$this->activity_staff($request)) {
+            return new WP_Error('forbidden', 'You cannot delete activity.', array('status' => 403));
         }
 
-        // Remove "Bearer " prefix if present
-        $token = str_replace('Bearer ', '', $token);
+        $ids = isset($request['ids']) ? array_values(array_filter(array_map('absint', (array) $request['ids']))) : [];
 
-        // Decode the token
-        try {
-            $decoded_token = JWT::decode($token, new Key(JWT_AUTH_SECRET_KEY, 'HS256'));
-        } catch (Exception $e) {
-            return new WP_Error('invalid_token', 'Invalid or expired token', array('status' => 401));
+        if (!$ids) {
+            die(wp_json_encode(['status' => 'failed', 'message' => 'Nothing selected.']));
         }
 
+        global $wpdb;
+        $table = $wpdb->prefix . 'cstore_activities';
+        $placeholders = implode(',', array_fill(0, count($ids), '%d'));
+        $deleted = $wpdb->query($wpdb->prepare("DELETE FROM $table WHERE id IN ($placeholders)", $ids));
 
-        // Get user by ID
-        // $user = get_user_by('id', $decoded_token->sub);
-
-
-
-        $user_id = $decoded_token->sub ?? $decoded_token->user_id ?? $decoded_token->data->user->id ?? null;
-
-        if (!$user_id) {
-            return new WP_Error('invalid_token', 'User ID not found in token', array('status' => 401));
+        if ($deleted === false) {
+            die(wp_json_encode(['status' => 'failed', 'message' => 'There is an error.']));
         }
 
-
-        $body = $request->get_body();
-        $body_arr = json_decode($body, true);
-        $ids     = isset($request['ids']) ? ($request['ids']) : [];
-
-
-        // $user_id = 1;
-
-
-        $response = [];
-
-        $gmt_offset = get_option('gmt_offset');
-        $datetime = gmdate('Y-m-d H:i:s', strtotime('+' . $gmt_offset . ' hour'));
-        $ComboStoreActivitiy = new ComboStoreActivitiy();
-
-
-
-        if (!empty($ids)) {
-            foreach ($ids as $id) {
-                $_response = $ComboStoreActivitiy->delete(["id" => $id]);
-            }
-        }
-
-
-
-        if ($_response['status']) {
-            $_response['status'] = "success";
-            $_response['message'] = "Subscription deleted.";
-        } else {
-            $_response['status'] = "failed";
-            $_response['message'] = "There is an error.";
-        }
-
-
-        die(wp_json_encode($_response));
+        die(wp_json_encode([
+            'status'  => 'success',
+            'deleted' => (int) $deleted,
+            'message' => sprintf('%d %s deleted.', (int) $deleted, $deleted == 1 ? 'entry' : 'entries'),
+        ]));
     }
 
 
@@ -15595,62 +16334,52 @@ class ComboStoreRest
      */
     public function add_activity($request)
     {
-        // $token = $request->get_header('Authorization');
+        /*
+            Storefront events (add to cart, ...). Open to guests. The user is
+            taken from the sign-in token when there is one, never from the
+            body: the body's userid let anyone log events as any customer.
+        */
+        $body_arr = json_decode($request->get_body(), true);
+        if (!is_array($body_arr)) $body_arr = [];
 
-
-        // if (!$token) {
-        //     return new WP_Error('missing_token', 'Authorization token is required', array('status' => 401));
-        // }
-
-        // // Remove "Bearer " prefix if present
-        // $token = str_replace('Bearer ', '', $token);
-
-        // // Decode the token
-        // try {
-        //     $decoded_token = JWT::decode($token, new Key(JWT_AUTH_SECRET_KEY, 'HS256'));
-        // } catch (Exception $e) {
-        //     return new WP_Error('invalid_token', 'Invalid or expired token', array('status' => 401));
-        // }
-
-
-        // // Get user by ID
-        // // $user = get_user_by('id', $decoded_token->sub);
-
-
-
-        // $user_id = $decoded_token->sub ?? $decoded_token->user_id ?? $decoded_token->data->user->id ?? null;
-
-        // if (!$user_id) {
-        //     return new WP_Error('invalid_token', 'User ID not found in token', array('status' => 401));
-        // }
-
-        $body = $request->get_body();
-        $body_arr = json_decode($body, true);
-
-        $response = [];
-
-        error_log($body);
-
+        $body_arr['userid'] = $this->activity_request_user_id($request);
 
         $ComboStoreActivitiy = new ComboStoreActivitiy();
-
-
         $_response = $ComboStoreActivitiy->create($body_arr);
-        $id = isset($_response['id']) ? $_response['id'] : 0;
 
-
+        $response = [];
         if (isset($_response['success'])) {
             $response['status'] = "success";
-            $response['id'] = $id;
-            $response['message'] = "Thank you for your subscription.";
+            $response['id'] = $_response['id'] ?? 0;
+            $response['message'] = "Activity recorded.";
         } else {
             $response['status'] = "failed";
-            $response['message'] = "There is an error.";
+            $response['message'] = $_response['message'] ?? "There is an error.";
         }
 
-
-
         die(wp_json_encode($response));
+    }
+
+    /** The signed-in user's id from the Bearer token, or 0 for a guest or a bad token. */
+    private function activity_request_user_id($request)
+    {
+        $token = (string) $request->get_header('Authorization');
+        if ($token === '' || !defined('JWT_AUTH_SECRET_KEY')) return 0;
+
+        try {
+            $decoded = JWT::decode(str_replace('Bearer ', '', $token), new Key(JWT_AUTH_SECRET_KEY, 'HS256'));
+        } catch (Exception $e) {
+            return 0;
+        }
+
+        $user_id = absint($decoded->sub ?? $decoded->user_id ?? $decoded->data->user->id ?? 0);
+        return ($user_id && get_userdata($user_id)) ? $user_id : 0;
+    }
+
+    /** Staff who may read and clear the activity log (the Stats section). */
+    private function activity_staff($request)
+    {
+        return (bool) array_intersect(['administrator', 'store_manager'], $this->request_user_roles($request));
     }
     /**
      * Return Posts
@@ -16671,6 +17400,31 @@ class ComboStoreRest
         $ComboStorePurchases = new ComboStorePurchases();
         $response = $ComboStorePurchases->get_purchase($purchase_id);
 
+        /*
+            Any signed-in user, a customer too, could read any purchase: what
+            the store paid, and the supplier's details. Staff who manage
+            purchases read any; anyone else only one they created, or - a
+            supplier granted Purchases - one made from them.
+        */
+        if (!array_intersect(['administrator', 'store_manager'], (array) $userRoles)) {
+            $row = is_array($response) ? $response : (array) $response;
+            $row = isset($row['purchase']) ? (array) $row['purchase'] : $row;
+
+            $is_creator  = absint($row['user_id'] ?? 0) === absint($user_id);
+            $is_supplier = in_array('supplier', (array) $userRoles, true)
+                && ComboStoreRolePermissions::granted('accounts', 'supplier')
+                && absint($row['supplier_id'] ?? 0) === absint($user_id);
+
+            if (!$is_creator && !$is_supplier) {
+                return new WP_Error('forbidden', 'You cannot view this purchase', array('status' => 403));
+            }
+
+            /* The store's own notes are internal: a supplier sees the purchase, not them. */
+            if (!$is_creator && isset($response['purchase']) && is_array($response['purchase'])) {
+                unset($response['purchase']['note'], $response['purchase']['advance_payment_note']);
+            }
+        }
+
         die(wp_json_encode($response));
     }
 
@@ -17181,7 +17935,7 @@ class ComboStoreRest
         $method = isset($request['payment_method']) ? sanitize_key($request['payment_method']) : '';
         $transaction_id = isset($request['transaction_id']) ? sanitize_text_field((string) $request['transaction_id']) : '';
 
-        if (!in_array($method, ['stripe', 'paddle', 'eps', 'aamarpay', 'bkash', 'nagad'], true)) {
+        if (!in_array($method, ['stripe', 'paddle', 'eps', 'aamarpay', 'bkash', 'nagad', 'shurjopay', 'sslcommerz', 'paystation', 'uddoktapay', 'portwallet'], true)) {
             return new WP_Error('invalid_method', 'Unknown payment gateway', ['status' => 400]);
         }
 
@@ -17413,7 +18167,21 @@ class ComboStoreRest
 
         $delivery = $ComboStoreDeliveries->get_delivery($order_id, $delivery_id);
 
+        /*
+            Any signed-in user could read any delivery: the customer, the
+            rider, the courier and tracking. Staff who work with orders read
+            any; a rider only one assigned to them; anyone else (a customer)
+            only one on their own order.
+        */
+        if (is_array($delivery) && !empty($delivery['id'])) {
+            $is_staff = (bool) array_intersect(['administrator', 'store_manager', 'support_agent'], (array) $userRoles);
+            $is_rider = in_array('rider', (array) $userRoles, true) && absint($delivery['rider_id'] ?? 0) === absint($user_id);
+            $is_owner = absint($delivery['customer_id'] ?? 0) === absint($user_id);
 
+            if (!$is_staff && !$is_rider && !$is_owner) {
+                return new WP_Error('forbidden', 'You cannot view this delivery', array('status' => 403));
+            }
+        }
 
         $response['delivery'] = ($delivery);
 
@@ -17804,6 +18572,29 @@ class ComboStoreRest
                 'phones'  => $phones,
                 'kids'  => $kids,
                 'orders_count'  => $orders_count,
+                /*
+                    Their own affiliate sign-up application (ComboStoreAffiliates
+                    "Applications"), or null if they never applied. Shown as a
+                    status notice in the customer's account and dashboard.
+                    Only the status and dates - not who decided it.
+                */
+                'affiliate_application' => $this->own_affiliate_application($user->ID),
+                /* Whether apply_for_affiliate would accept them now (shopper, store open, no application yet). */
+                'affiliate_can_apply' => ComboStoreAffiliates::apply_refusal($user) === '',
+                'affiliate_needs_approval' => ComboStoreAffiliates::signup_needs_approval(),
+                /* After a rejection: when they may apply again (site time), '' once they may. */
+                'affiliate_reapply_from' => ComboStoreAffiliates::reapply_from($user->ID),
+                /* Their own rider sign-up application ({status, applied_at, decided_at, message} or null). */
+                'rider_application' => ComboStoreRiderApplications::own_application($user->ID),
+                /*
+                    Whether apply_as_rider would accept them now (a shopper, Rider
+                    sign-up open, no application waiting, any rejection's wait over),
+                    and after a rejection the date they may apply again from.
+                    rider_can_reapply is the same answer limited to rejected applicants.
+                */
+                'rider_can_apply' => ($rider_can_apply = ComboStoreRiderApplications::apply_refusal($user) === ''),
+                'rider_can_reapply' => $rider_can_apply && get_user_meta($user->ID, ComboStoreRiderApplications::APPLICATION_META, true) === 'rejected',
+                'rider_reapply_from' => ComboStoreRiderApplications::reapply_from($user->ID),
 
             ),
         ));
@@ -17967,101 +18758,136 @@ class ComboStoreRest
         $apiKeys = $settings['apiKeys'] ?? [];
         $api_key = $apiKeys['bdcourier']['key'] ?? '';
 
+        /* The service picked on the Fraud Checker screen
+           (fraudCheck.mobilefraudcheck.service). `steadfast` asks Steadfast
+           alone; anything else keeps BD Courier first, with Steadfast filling
+           in when BD Courier is not set up or has no Steadfast row. */
+        $service = $settings['fraudCheck']['mobilefraudcheck']['service'] ?? '';
 
-        $ch = curl_init();
-        curl_setopt($ch, CURLOPT_URL, "https://api.bdcourier.com/courier-check");
-        curl_setopt($ch, CURLOPT_POST, 1);
-        curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode(["phone" => $phone]));
-        curl_setopt($ch, CURLOPT_HTTPHEADER, [
-            "Content-Type: application/json",
-            "Authorization: Bearer $api_key"
-        ]);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        $response = curl_exec($ch);
-        curl_close($ch);
 
+        /* BD Courier (all couriers in one paid call) when its key is set. It
+           used to be called with an empty key too. */
+        $response = '';
+        $decoded = null;
+
+        /* fraudchecker.link when picked: its per-courier rows plus a summary
+           row, in the BD Courier shape the popover lists. On failure the
+           Steadfast check below still fills in, and the reason is passed on. */
+        if ($service === 'fraudchecker') {
+            $fcl = new FraudCheckerLink();
+
+            if ($fcl->available()) {
+                $fc = $fcl->check($phone, !empty($request['force']));
+
+                if (!empty($fc['success'])) {
+                    $rows = [];
+                    foreach ($fc['couriers'] as $id => $row) {
+                        $rows[$id] = $row + ['logo' => '', 'source' => 'fraudchecker'];
+                    }
+                    $rows['summary'] = [
+                        'name'             => 'Summary',
+                        'total_parcel'     => $fc['total_parcel'],
+                        'success_parcel'   => $fc['success_parcel'],
+                        'cancelled_parcel' => $fc['cancelled_parcel'],
+                        'success_ratio'    => $fc['success_ratio'],
+                        'source'           => 'fraudchecker',
+                    ];
+                    $decoded = ['status' => 'success', 'data' => $rows];
+                } else {
+                    $decoded = ['status' => 'error', 'data' => []];
+                }
+
+                $decoded['fraudchecker_check'] = [
+                    'success' => !empty($fc['success']),
+                    'message' => $fc['message'] ?? '',
+                ];
+                $response = wp_json_encode($decoded);
+            }
+        }
+
+        if ($api_key && !in_array($service, ['steadfast', 'couriers', 'fraudchecker'], true)) {
+            $ch = curl_init();
+            curl_setopt($ch, CURLOPT_URL, "https://api.bdcourier.com/courier-check");
+            curl_setopt($ch, CURLOPT_POST, 1);
+            curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode(["phone" => $phone]));
+            curl_setopt($ch, CURLOPT_HTTPHEADER, [
+                "Content-Type: application/json",
+                "Authorization: Bearer $api_key"
+            ]);
+            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+            curl_setopt($ch, CURLOPT_TIMEOUT, 30);
+            $response = (string) curl_exec($ch);
+            curl_close($ch);
+
+            $decoded = json_decode($response, true);
+        }
+
+        /* The dashboard lists every entry of `data` as "name: success/total".
+           Older BD Courier answers put the couriers under `courierData`. */
+        $list_key = is_array($decoded) && isset($decoded['courierData']) && !isset($decoded['data']) ? 'courierData' : 'data';
+        /* The store's own courier accounts (Steadfast, Pathao, RedX, Paperfly,
+           Carry Bee; cached
+           30 min each) fill in every courier the service above gave no row
+           for - or are the whole answer for the `couriers` / `steadfast`
+           services. Failures are passed on in `courier_checks`. */
+        $only = $service === 'steadfast' ? ['steadfast'] : null;
+        $missing = [];
+        foreach (['steadfast', 'pathao', 'redx', 'paperfly', 'carrybee'] as $id) {
+            $row = is_array($decoded) && isset($decoded[$list_key][$id]) ? $decoded[$list_key][$id] : null;
+            if ((!$only || in_array($id, $only, true)) && (!is_array($row) || empty($row['total_parcel']))) {
+                $missing[] = $id;
+            }
+        }
+
+        $own = $missing ? $this->own_courier_fraud_checks($phone, $missing, !empty($request['force'])) : [];
+
+        if ($own) {
+            if (!is_array($decoded)) {
+                $decoded = ['status' => 'success', $list_key => []];
+            }
+            if (!isset($decoded[$list_key]) || !is_array($decoded[$list_key])) {
+                $decoded[$list_key] = [];
+            }
+
+            $decoded['courier_checks'] = [];
+
+            foreach ($own as $id => $result) {
+                if (!empty($result['success'])) {
+                    $decoded[$list_key][$id] = [
+                        'name'             => $result['name'],
+                        'logo'             => '',
+                        'total_parcel'     => $result['total_parcel'],
+                        'success_parcel'   => $result['success_parcel'],
+                        'cancelled_parcel' => $result['cancelled_parcel'],
+                        'success_ratio'    => $result['success_ratio'],
+                        'rating'           => $result['rating'] ?? null,
+                        'fraud_reports'    => $result['fraud_reports'] ?? null,
+                        'frauds'           => $result['frauds'] ?? [],
+                        'source'           => $result['source'],
+                    ];
+                }
+
+                $decoded['courier_checks'][$id] = [
+                    'success' => !empty($result['success']),
+                    'message' => $result['message'] ?? '',
+                ];
+            }
+
+            $response = wp_json_encode($decoded);
+        }
+
+        if ($response === '') {
+            $response = wp_json_encode([
+                'status'  => 'error',
+                'message' => 'No fraud checker is set up: add a BD Courier or Fraud Checker key, or a Steadfast / Pathao / RedX / Paperfly / Carry Bee login in Settings -> Couriers.',
+            ]);
+        }
 
         $responses['errors'] = false;
         $responses['data'] = $response;
         die(wp_json_encode($responses));
     }
 
-    /**
-     * Return Posts
-     *
-     * @since 1.0.0
-     * @param WP_REST_Request $request Post data.
-     */
-    public function check_mobile_fraud_bk($request)
-    {
-
-
-        $responses = [];
-
-        $token = $request->get_header('Authorization');
-
-
-        if (!$token) {
-            return new WP_Error('missing_token', 'Authorization token is required', array('status' => 401));
-        }
-
-        // Remove "Bearer " prefix if present
-        $token = str_replace('Bearer ', '', $token);
-
-        // Decode the token
-        try {
-            $decoded_token = JWT::decode($token, new Key(JWT_AUTH_SECRET_KEY, 'HS256'));
-        } catch (Exception $e) {
-            return new WP_Error('invalid_token', 'Invalid or expired token', array('status' => 401));
-        }
-
-
-        // Get user by ID
-        // $user = get_user_by('id', $decoded_token->sub);
-
-
-
-        $user_id = $decoded_token->sub ?? $decoded_token->user_id ?? $decoded_token->data->user->id ?? null;
-
-        if (!$user_id) {
-            return new WP_Error('invalid_token', 'User ID not found in token', array('status' => 401));
-        }
-
-        $phone     = isset($request['phone']) ? sanitize_text_field($request['phone']) : '';
-
-
-        if (empty($phone)) {
-            $responses['errors'] = true;
-            $responses['message'] = 'Phone number is required';
-            die(wp_json_encode($responses));
-        }
-
-
-        $api_key = "8113cfb824443bc946ece74ed557c510";
-
-        $url = "https://fraudchecker.link/api/v1/qc/";
-        $data = array('phone' => $phone);
-
-        $options = array(
-            'http' => array(
-                'header' => "Authorization: Bearer " . $api_key . "\r\n" .
-                    "Content-type: application/x-www-form-urlencoded\r\n",
-                'method' => 'POST',
-                'content' => http_build_query($data)
-            )
-        );
-
-        $context = stream_context_create($options);
-        $response = file_get_contents($url, false, $context);
-
-
-        $result = json_decode($response, true);
-
-
-        $responses['errors'] = false;
-        $responses['data'] = $result;
-        die(wp_json_encode($responses));
-    }
 
 
 
@@ -18704,6 +19530,27 @@ class ComboStoreRest
             'has_orderd',
         );
 
+        /*
+         * One account per phone number, as at sign-up (ComboStoreRegister
+         * phone_taken): phone sign-in refuses a number two accounts share.
+         * Checked before anything is written, and only when the number
+         * actually changes, so accounts that already share one can still
+         * save the rest of their profile.
+         */
+        if ($has('phone')) {
+            $new_phone = trim(sanitize_text_field((string) $userData['phone']));
+            $old_phone = (string) get_user_meta($id, 'phone', true);
+            if ($new_phone !== ''
+                && ComboStoreRegister::phone_key($new_phone) !== ComboStoreRegister::phone_key($old_phone)
+                && ComboStoreRegister::phone_taken($new_phone, (int) $id)) {
+                die(wp_json_encode(array(
+                    'error' => true,
+                    'field' => 'phone',
+                    'message' => 'This phone number is already used by another account.',
+                )));
+            }
+        }
+
         $userdata = array('ID' => $id);
 
         if ($has('first_name')) {
@@ -19133,22 +19980,53 @@ class ComboStoreRest
          *    Any staff role used to be enough, so a support agent could make
          *    store managers; the dashboard lists that create staff are
          *    administrator-only anyway.
+         *  - the one exception is a public sign-up role (PUBLIC_SIGNUP_ROLES,
+         *    the storefront Register block's "Join as" choice): anyone may
+         *    pick it, but only while the store allows it and the role holds
+         *    nothing beyond its own scoped menus (public_signup_refusal).
          */
         $role = 'customer';
 
         if ($requested_role !== '' && $requested_role !== 'customer') {
 
             $requester = $request->get_header('Authorization') ? $this->get_ticket_user($request) : null;
+            $is_admin = $requester && !is_wp_error($requester) && in_array('administrator', (array) $requester->roles, true);
 
-            if (!$requester || is_wp_error($requester) || !in_array('administrator', (array) $requester->roles, true)) {
+            if ($is_admin) {
+                if (!get_role($requested_role)) {
+                    die(wp_json_encode(wp_json_encode(array('error' => true, 'messages' => array('Unknown role.')))));
+                }
+            } elseif (in_array($requested_role, self::PUBLIC_SIGNUP_ROLES, true)) {
+                $refusal = $this->public_signup_refusal($requested_role);
+                if ($refusal) {
+                    die(wp_json_encode(wp_json_encode(array('error' => true, 'messages' => array($refusal)))));
+                }
+            } else {
                 die(wp_json_encode(wp_json_encode(array('error' => true, 'messages' => array('Only an administrator can create this kind of account.')))));
             }
 
-            if (!get_role($requested_role)) {
-                die(wp_json_encode(wp_json_encode(array('error' => true, 'messages' => array('Unknown role.')))));
-            }
-
             $role = $requested_role;
+        }
+
+        /*
+         * Approval step: while Settings > Affiliates "Approve new affiliate
+         * sign-ups" is on (the default), a public affiliate sign-up creates a
+         * plain customer and files an application; the affiliate role comes
+         * only when a manager approves it (ComboStoreAffiliates
+         * decide_affiliate_application). Administrators adding affiliates in
+         * the dashboard are not held back.
+         */
+        $apply_as_affiliate = $role === 'affiliate' && empty($is_admin) && ComboStoreAffiliates::signup_needs_approval();
+
+        /*
+         * Riders always go through review: they can read every order, so a
+         * public rider sign-up is a customer plus a pending rider application
+         * (ComboStoreRiderApplications); there is no switch to skip it.
+         */
+        $apply_as_rider = $role === 'rider' && empty($is_admin);
+
+        if ($apply_as_affiliate || $apply_as_rider) {
+            $role = 'customer';
         }
 
 
@@ -19167,9 +20045,84 @@ class ComboStoreRest
 
         ]);
 
+        if ($apply_as_affiliate) {
+            $created = json_decode($response, true);
+            if (is_array($created) && empty($created['error']) && !empty($created['user_id']) && !is_array($created['user_id'])) {
+                ComboStoreAffiliates::open_application((int) $created['user_id']);
+                $created['affiliate_application'] = 'pending';
+                $created['messages'] = ['Your account is ready and your affiliate application has been sent. We will email you once it is approved.'];
+                $response = wp_json_encode($created);
+            }
+        }
+
+        if ($apply_as_rider) {
+            $created = json_decode($response, true);
+            if (is_array($created) && empty($created['error']) && !empty($created['user_id']) && !is_array($created['user_id'])) {
+                ComboStoreRiderApplications::open_application((int) $created['user_id']);
+                $created['rider_application'] = 'pending';
+                $created['messages'] = ['Your account is ready and your rider application has been sent. We will email you once it is approved.'];
+                $response = wp_json_encode($created);
+            }
+        }
+
 
 
         die(wp_json_encode($response));
+    }
+
+    /*
+     * Roles a visitor may give their own new account on the storefront
+     * sign-up, besides customer. Never a staff role, and never a custom
+     * (cstore_*) role: those act as store manager / support agent in the
+     * REST gate, so a public sign-up would hand out staff access.
+     */
+    const PUBLIC_SIGNUP_ROLES = ['affiliate', 'rider'];
+
+    /**
+     * A user's affiliate application for get_user: {status, applied_at,
+     * decided_at, message} or null. `message` is the store's note with a
+     * rejection ('' otherwise) - addressed to this user, so theirs to see.
+     */
+    private function own_affiliate_application($user_id)
+    {
+        $status = (string) get_user_meta($user_id, ComboStoreAffiliates::APPLICATION_META, true);
+        if (!in_array($status, ComboStoreAffiliates::APPLICATION_STATUSES, true)) return null;
+
+        return [
+            'status'     => $status,
+            'applied_at' => (string) get_user_meta($user_id, ComboStoreAffiliates::APPLIED_AT_META, true),
+            'decided_at' => (string) get_user_meta($user_id, ComboStoreAffiliates::DECIDED_AT_META, true),
+            'message'    => $status === 'rejected' ? (string) get_user_meta($user_id, ComboStoreAffiliates::REJECTION_MESSAGE_META, true) : '',
+        ];
+    }
+
+    /**
+     * Why a visitor may not sign up as $role right now, or '' when they may.
+     *
+     * - affiliate: only while Settings > Affiliates "Affiliate sign-up" is on
+     *   (combo_store_settings[affiliates][allowSignup] === true; off unless set).
+     * - the role must exist and hold nothing beyond `read` and the ComboStore
+     *   capabilities Roles & Permissions allows that role (its own, server-
+     *   scoped menus). If a plugin or a manual edit gave it more, sign-ups
+     *   stop rather than hand those powers to anyone with an email address.
+     */
+    private function public_signup_refusal($role)
+    {
+        if (!in_array($role, self::PUBLIC_SIGNUP_ROLES, true) || ComboStoreRolePermissions::is_custom_role($role)) {
+            return 'Only an administrator can create this kind of account.';
+        }
+
+        /* The store switch and the role's capability check, shared with apply_for_affiliate. */
+        if ($role === 'affiliate') {
+            return ComboStoreAffiliates::self_join_refusal();
+        }
+
+        /* Settings > Riders "Rider sign-up" and the rider role's capability check. */
+        if ($role === 'rider') {
+            return ComboStoreRiderApplications::signup_refusal();
+        }
+
+        return 'Only an administrator can create this kind of account.';
     }
 
 
@@ -21022,64 +21975,56 @@ class ComboStoreRest
      * @since 1.0.0
      * @param WP_REST_Request $request Post data.
      */
+    /**
+     * Permanently delete media items, files included (staff).
+     *
+     * Body: { ids: [..] }. Only attachments are deleted: this used to accept
+     * any signed-in user and wp_delete_post() any id, so a customer's token
+     * could delete products, orders' posts or pages. Ids that are not
+     * attachments are skipped and reported.
+     *
+     * Response: { success, deleted: [..], skipped: [..] }.
+     *
+     * @param WP_REST_Request $request Post data.
+     */
     public function delete_medias($request)
     {
-        $token = $request->get_header('Authorization');
-
-
-        if (!$token) {
-            return new WP_Error('missing_token', 'Authorization token is required', array('status' => 401));
+        $auth = $this->license_request_user($request);
+        if (is_wp_error($auth)) return $auth;
+        if (!$auth['is_staff']) {
+            return new WP_Error('forbidden', 'Only store staff can delete media', array('status' => 403));
         }
 
-        // Remove "Bearer " prefix if present
-        $token = str_replace('Bearer ', '', $token);
+        $ids = isset($request['ids']) ? array_unique(array_filter(array_map('absint', (array) $request['ids']))) : [];
 
-        // Decode the token
-        try {
-            $decoded_token = JWT::decode($token, new Key(JWT_AUTH_SECRET_KEY, 'HS256'));
-        } catch (Exception $e) {
-            return new WP_Error('invalid_token', 'Invalid or expired token', array('status' => 401));
-        }
+        $deleted = [];
+        $skipped = [];
 
-
-        //Get user by ID
-        // $user = get_user_by('id', $decoded_token->sub);
-
-
-
-        $user_id = $decoded_token->sub ?? $decoded_token->user_id ?? $decoded_token->data->user->id ?? null;
-
-        if (!$user_id) {
-            return new WP_Error('invalid_token', 'User ID not found in token', array('status' => 401));
-        }
-
-
-        $ids     = isset($request['ids']) ? ($request['ids']) : [];
-
-
-        $response = [];
-
-
-
-        if (!empty($ids)) {
-            foreach ($ids as $id) {
-                wp_delete_post($id, false);
+        foreach ($ids as $id) {
+            if (get_post_type($id) !== 'attachment') {
+                $skipped[] = $id;
+                continue;
+            }
+            /* Backups left by the image editor's "Replace" (save_media_edit). */
+            $backups = get_post_meta($id, '_cstore_edit_backups', true);
+            if (is_array($backups)) {
+                $basedir = trailingslashit(wp_get_upload_dir()['basedir']);
+                foreach ($backups as $backup) {
+                    if (!empty($backup['file'])) wp_delete_file($basedir . $backup['file']);
+                }
+            }
+            if (wp_delete_attachment($id, true)) {
+                $deleted[] = $id;
+            } else {
+                $skipped[] = $id;
             }
         }
 
-        $response['success'] = true;
-
-
-        // if ($inserted) {
-        //     $response['id'] = $inserted;
-        //     $response['success'] = true;
-        // }
-
-        // if (!$inserted) {
-        //     $response['errors'] = true;
-        // }
-
-        die(wp_json_encode($response));
+        die(wp_json_encode([
+            'success' => true,
+            'deleted' => array_values($deleted),
+            'skipped' => array_values($skipped),
+        ]));
     }
 
 
@@ -21446,111 +22391,75 @@ class ComboStoreRest
      * @since 1.0.0
      * @param WP_REST_Request $request Post data.
      */
+    /**
+     * Duplicate one media item (staff): the file is copied to a new name in the
+     * same folder and gets its own attachment, so deleting either one never
+     * removes the other's file.
+     *
+     * This used to accept any signed-in user and copy any post id, and for
+     * media it made a "draft" attachment (hidden from the library) whose
+     * _wp_attached_file pointed at the original file - deleting that copy
+     * deleted the original's file too.
+     *
+     * Body: { id }. Response: { success, id } (the new attachment).
+     *
+     * @param WP_REST_Request $request Post data.
+     */
     public function duplicate_media($request)
     {
-        $token = $request->get_header('Authorization');
-
-
-        if (!$token) {
-            return new WP_Error('missing_token', 'Authorization token is required', array('status' => 401));
+        $auth = $this->license_request_user($request);
+        if (is_wp_error($auth)) return $auth;
+        if (!$auth['is_staff']) {
+            return new WP_Error('forbidden', 'Only store staff can duplicate media', array('status' => 403));
         }
 
-        // Remove "Bearer " prefix if present
-        $token = str_replace('Bearer ', '', $token);
-
-        // Decode the token
-        try {
-            $decoded_token = JWT::decode($token, new Key(JWT_AUTH_SECRET_KEY, 'HS256'));
-        } catch (Exception $e) {
-            return new WP_Error('invalid_token', 'Invalid or expired token', array('status' => 401));
+        $post_id = isset($request['id']) ? absint($request['id']) : 0;
+        $post = $post_id ? get_post($post_id) : null;
+        if (!$post || $post->post_type !== 'attachment') {
+            return new WP_Error('not_found', 'Media not found', array('status' => 404));
         }
 
-
-        //Get user by ID
-        // $user = get_user_by('id', $decoded_token->sub);
-
-
-
-        $user_id = $decoded_token->sub ?? $decoded_token->user_id ?? $decoded_token->data->user->id ?? null;
-
-        if (!$user_id) {
-            return new WP_Error('invalid_token', 'User ID not found in token', array('status' => 401));
+        $file = get_attached_file($post_id);
+        if (!$file || !file_exists($file)) {
+            return new WP_Error('file_missing', 'The file of this media item is missing', array('status' => 404));
         }
 
+        $dir = dirname($file);
+        $new_file = $dir . '/' . wp_unique_filename($dir, wp_basename($file));
+        if (!@copy($file, $new_file)) {
+            return new WP_Error('copy_failed', 'Could not copy the file', array('status' => 500));
+        }
 
-        $post_id     = isset($request['id']) ? ($request['id']) : [];
+        $new_id = wp_insert_attachment([
+            'post_author'    => $auth['user']->ID,
+            'post_title'     => $post->post_title . ' - Copy of #' . $post_id,
+            'post_content'   => $post->post_content,
+            'post_excerpt'   => $post->post_excerpt,
+            'post_mime_type' => $post->post_mime_type,
+            'post_status'    => 'inherit',
+        ], $new_file, 0, true);
 
+        if (is_wp_error($new_id)) {
+            @unlink($new_file);
+            return new WP_Error('insert_failed', $new_id->get_error_message(), array('status' => 500));
+        }
 
-        $response = [];
-
-        if (!empty($post_id)) {
-
-
-            $post = get_post($post_id);
-
-            if (isset($post) && $post != null) {
-
-                /*
-                * new post data array
-                */
-                $args = array(
-                    'comment_status' => $post->comment_status,
-                    'ping_status'    => $post->ping_status,
-                    'post_author'    => $user_id,
-                    'post_content'   => $post->post_content,
-                    'post_excerpt'   => $post->post_excerpt,
-                    'post_name'      => $post->post_name,
-                    'post_parent'    => $post->post_parent,
-                    'post_password'  => $post->post_password,
-                    'post_status'    => 'draft',
-                    'post_title'     => $post->post_title . ' - Copy of #' . $post_id,
-                    'post_type'      => $post->post_type,
-                    'to_ping'        => $post->to_ping,
-                    'menu_order'     => $post->menu_order
-                );
-
-                /*
-                * insert the post by wp_insert_post() function
-                */
-                $new_post_id = wp_insert_post($args);
-
-                /*
-                * get all current post terms ad set them to the new post draft
-                */
-                $taxonomies = get_object_taxonomies($post->post_type); // returns array of taxonomy names for post type, ex array("category", "post_tag");
-                foreach ($taxonomies as $taxonomy) {
-                    $post_terms = wp_get_object_terms($post_id, $taxonomy, array('fields' => 'slugs'));
-                    wp_set_object_terms($new_post_id, $post_terms, $taxonomy, false);
-                }
-
-                /*
-                * duplicate all post meta just in two SQL queries
-                */
-                // Copy post metadata
-                $data = get_post_custom($post_id);
-                foreach ($data as $key => $values) {
-                    foreach ($values as $value) {
-                        add_post_meta($new_post_id, $key, maybe_unserialize($value)); // it is important to unserialize data to avoid conflicts.
-                    }
-                }
+        /* Alt text, the restricted flag and other plugin meta come along;
+           WordPress's own file meta is made fresh for the new file. */
+        $skip = ['_wp_attached_file', '_wp_attachment_metadata', '_wp_attachment_backup_sizes', '_edit_lock', '_edit_last'];
+        foreach (get_post_custom($post_id) as $key => $values) {
+            if (in_array($key, $skip, true)) continue;
+            foreach ($values as $value) {
+                add_post_meta($new_id, $key, wp_slash(maybe_unserialize($value)));
             }
         }
 
+        if (!function_exists('wp_generate_attachment_metadata')) {
+            require_once ABSPATH . 'wp-admin/includes/image.php';
+        }
+        wp_update_attachment_metadata($new_id, wp_generate_attachment_metadata($new_id, $new_file));
 
-
-        $response['success'] = true;
-
-
-        // if ($inserted) {
-        //     $response['id'] = $inserted;
-        //     $response['success'] = true;
-        // }
-
-        // if (!$inserted) {
-        //     $response['errors'] = true;
-        // }
-
-        die(wp_json_encode($response));
+        die(wp_json_encode(['success' => true, 'id' => $new_id]));
     }
 
 

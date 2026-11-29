@@ -18,6 +18,232 @@ use Exception;
  */
 class CarrybeeCourier
 {
+    use CourierFraudTrait;
+
+    const PANEL_URL = 'https://merchant.carrybee.com';
+    const PANEL_API = 'https://api-merchant.carrybee.com';
+
+    private function panel_login()
+    {
+        $settings = get_option('combo_store_settings', []);
+        $carrybee = $settings['couriers']['carrybee'] ?? [];
+
+        return [
+            'phone'    => $this->fraud_normalize_phone($carrybee['panel_phone'] ?? ''),
+            'password' => (string) ($carrybee['panel_password'] ?? ''),
+        ];
+    }
+
+    /** Can the delivery-history lookup run? It needs the merchant panel login (couriers.carrybee.panel_phone / panel_password). */
+    public function fraud_check_available()
+    {
+        $login = $this->panel_login();
+        return $login['phone'] !== '' && $login['password'] !== '';
+    }
+
+    /**
+     * A phone's Carry Bee history from the merchant panel: sign in through
+     * the panel's NextAuth flow (csrf -> callback/login -> session), then
+     * GET api-merchant.carrybee.com/api/v2/businesses/{business}/customers/+880...
+     * Answer data: total_order, cancelled_order, success_rate, fraud_count.
+     * A 404 means Carry Bee has never delivered to the number (0/0).
+     * The client-id API used for booking cannot read this.
+     */
+    public function fraud_check($phone, $force = false)
+    {
+        $phone = $this->fraud_normalize_phone($phone);
+
+        if (!$phone) {
+            return ['success' => false, 'message' => 'Enter a valid Bangladeshi mobile number (01XXXXXXXXX).'];
+        }
+
+        if (!$this->fraud_check_available()) {
+            return ['success' => false, 'message' => 'Carry Bee fraud check is not set up: add the merchant panel phone and password in Settings -> Couriers -> Carry Bee.'];
+        }
+
+        $cache_key = 'cstore_carrybee_fraud_' . md5($phone);
+        if ($cached = $this->fraud_cached($cache_key, $force)) {
+            return $cached;
+        }
+
+        $last = '';
+
+        for ($attempt = 0; $attempt < 2 && !$this->fraud_out_of_time(); $attempt++) {
+            $session = $this->panel_session($attempt > 0);
+
+            if (is_string($session)) {
+                return ['success' => false, 'phone' => $phone, 'message' => 'Carry Bee: ' . $session];
+            }
+
+            $url = self::PANEL_API . '/api/v2/businesses/' . rawurlencode($session['business_id']) . '/customers/' . rawurlencode('+880' . substr($phone, 1));
+
+            $res = wp_remote_get($url, [
+                'timeout' => $this->fraud_timeout(),
+                'headers' => $this->fraud_browser_headers(self::PANEL_URL, [
+                    'Content-Type'  => 'application/json',
+                    'Authorization' => 'Bearer ' . $session['token'],
+                ]),
+            ]);
+
+            if (is_wp_error($res)) {
+                return ['success' => false, 'phone' => $phone, 'message' => 'Carry Bee: ' . $res->get_error_message()];
+            }
+
+            $code = (int) wp_remote_retrieve_response_code($res);
+            $body = json_decode(wp_remote_retrieve_body($res), true);
+
+            if ($code === 404) {
+                return $this->fraud_result($cache_key, $phone, 'Carry Bee', 'carrybee_panel', 0, 0);
+            }
+
+            if ($code === 200 && is_array($body)) {
+                if (!empty($body['error']) || !isset($body['data']) || !is_array($body['data'])) {
+                    $message = !empty($body['message']) && is_scalar($body['message']) ? $body['message'] : 'no customer record in the answer';
+                    return ['success' => false, 'phone' => $phone, 'message' => 'Carry Bee: ' . $message];
+                }
+
+                $data = $body['data'];
+                $total = $this->fraud_first_number([$data], ['total_order', 'total_orders', 'total']);
+                $cancelled = $this->fraud_first_number([$data], ['cancelled_order', 'cancelled_orders', 'cancelled']);
+
+                if ($total === null) {
+                    return ['success' => false, 'phone' => $phone, 'message' => 'Carry Bee returned no order counts.'];
+                }
+
+                return $this->fraud_result($cache_key, $phone, 'Carry Bee', 'carrybee_panel', $total, max((int) $total - (int) $cancelled, 0), [
+                    'fraud_reports' => isset($data['fraud_count']) && is_numeric($data['fraud_count']) ? (int) $data['fraud_count'] : null,
+                ]);
+            }
+
+            /* Anything else: sign in again once. */
+            $last = is_array($body) && !empty($body['message']) && is_scalar($body['message']) ? $body['message'] : 'HTTP ' . $code;
+        }
+
+        return ['success' => false, 'phone' => $phone, 'message' => 'Carry Bee: ' . ($last !== '' ? $last : 'timed out')];
+    }
+
+    /**
+     * ['token' => bearer, 'business_id' => id] from a signed-in panel
+     * session (cached 50 minutes), or an error string.
+     */
+    private function panel_session($fresh = false)
+    {
+        $login = $this->panel_login();
+        $key = 'cstore_carrybee_panel_' . md5($login['phone']);
+
+        if (!$fresh) {
+            $saved = get_transient($key);
+            if (is_array($saved) && !empty($saved['token']) && !empty($saved['business_id'])) {
+                return $saved;
+            }
+        }
+
+        delete_transient($key);
+
+        /* 1. CSRF token + its cookie. */
+        $csrf = wp_remote_get(self::PANEL_URL . '/api/auth/csrf', [
+            'timeout' => $this->fraud_timeout(),
+            'headers' => $this->fraud_browser_headers(self::PANEL_URL),
+        ]);
+
+        if (is_wp_error($csrf)) {
+            return 'could not open the merchant panel (' . $csrf->get_error_message() . ').';
+        }
+
+        $csrf_body = json_decode(wp_remote_retrieve_body($csrf), true);
+        $csrf_token = is_array($csrf_body) && isset($csrf_body['csrfToken']) && is_string($csrf_body['csrfToken']) ? $csrf_body['csrfToken'] : '';
+
+        if ($csrf_token === '') {
+            return 'the merchant panel login has changed (no CSRF token).';
+        }
+
+        $jar = $this->carrybee_cookie_map(wp_remote_retrieve_cookies($csrf));
+
+        if ($this->fraud_out_of_time()) {
+            return 'timed out before the merchant panel login.';
+        }
+
+        /* 2. Credentials form. Success sets the auth.js session cookie. */
+        $signin = wp_remote_post(self::PANEL_URL . '/api/auth/callback/login', [
+            'timeout'     => $this->fraud_timeout(),
+            'redirection' => 0,
+            'cookies'     => $this->carrybee_cookies($jar),
+            'headers'     => $this->fraud_browser_headers(self::PANEL_URL),
+            'body'        => [
+                'phone'       => '+88' . $login['phone'],
+                'password'    => $login['password'],
+                'csrfToken'   => $csrf_token,
+                'callbackUrl' => self::PANEL_URL . '/login',
+            ],
+        ]);
+
+        if (is_wp_error($signin)) {
+            return 'merchant panel login failed (' . $signin->get_error_message() . ').';
+        }
+
+        $jar = array_merge($jar, $this->carrybee_cookie_map(wp_remote_retrieve_cookies($signin)));
+
+        $signed_in = false;
+        foreach (array_keys($jar) as $name) {
+            /* Large sessions are split into session-token.0, .1, ... */
+            if (strpos($name, 'authjs.session-token') !== false || strpos($name, 'next-auth.session-token') !== false) {
+                $signed_in = true;
+                break;
+            }
+        }
+
+        if (!$signed_in) {
+            return 'merchant panel login was rejected; check the panel phone and password.';
+        }
+
+        /* 3. Session: bearer token and the selected business. */
+        $session = wp_remote_get(self::PANEL_URL . '/api/auth/session', [
+            'timeout' => $this->fraud_timeout(),
+            'cookies' => $this->carrybee_cookies($jar),
+            'headers' => $this->fraud_browser_headers(self::PANEL_URL),
+        ]);
+
+        if (is_wp_error($session)) {
+            return 'could not read the merchant panel session (' . $session->get_error_message() . ').';
+        }
+
+        $s = json_decode(wp_remote_retrieve_body($session), true);
+        $s = is_array($s) ? $s : [];
+        $user = isset($s['user']) && is_array($s['user']) ? $s['user'] : [];
+
+        $token = $s['accessToken'] ?? ($s['access_token'] ?? ($user['accessToken'] ?? ($user['access_token'] ?? '')));
+        $business = $user['selectedBusinessId'] ?? ($user['businessId'] ?? ($user['business_id'] ?? ($user['merchantBusinesses'][0]['businessId'] ?? '')));
+
+        if (!is_scalar($token) || (string) $token === '' || !is_scalar($business) || (string) $business === '') {
+            return 'the merchant panel session has no access token or business.';
+        }
+
+        $out = ['token' => (string) $token, 'business_id' => (string) $business];
+        set_transient($key, $out, 50 * MINUTE_IN_SECONDS);
+
+        return $out;
+    }
+
+    private function carrybee_cookie_map($cookies)
+    {
+        $map = [];
+        foreach ((array) $cookies as $cookie) {
+            if (is_object($cookie) && isset($cookie->name)) {
+                $map[$cookie->name] = $cookie->value;
+            }
+        }
+        return $map;
+    }
+
+    private function carrybee_cookies($map)
+    {
+        $cookies = [];
+        foreach ($map as $name => $value) {
+            $cookies[] = new \WP_Http_Cookie(['name' => $name, 'value' => $value]);
+        }
+        return $cookies;
+    }
+
     const SANDBOX_URL = 'https://stage-sandbox.carrybee.com';
     const LIVE_URL    = 'https://developers.carrybee.com';
 

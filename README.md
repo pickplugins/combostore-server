@@ -4,7 +4,7 @@
 	Tags: eCommerce 
 	Requires at least: 3.8
 	Tested up to: 7.1
-	Stable tag: 1.0.7
+	Stable tag: 1.0.8
 	License: GPLv2 or later
 	License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
@@ -819,5 +819,5 @@ ComboStore Server is actively developed and may evolve as new eCommerce features
 == Changelog ==
 
 
-	= 1.0 =
+	= 1.0.0 =
     * 24/02/2025 Initial release.

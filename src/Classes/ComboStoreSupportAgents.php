@@ -71,7 +71,7 @@ class ComboStoreSupportAgents
 
     public function register_routes()
     {
-        foreach (['get_support_agents_summary', 'get_support_agent_overview', 'update_support_agent_details', 'assign_ticket'] as $route) {
+        foreach (['get_support_agents_summary', 'get_support_agent_overview', 'get_support_stats', 'update_support_agent_details', 'assign_ticket'] as $route) {
             register_rest_route('combo-store/v2', '/' . $route, array(
                 'methods'  => 'POST',
                 'callback' => array($this, $route),
@@ -331,6 +331,217 @@ class ComboStoreSupportAgents
             'closed_urgent'     => (int) ($closed_stats['urgent_n'] ?? 0),
             'avg_minutes'       => isset($closed_stats['avg_minutes']) && $closed_stats['avg_minutes'] !== null ? (int) round($closed_stats['avg_minutes']) : null,
             'recent_closed'     => $recent_closed ?: [],
+        ]);
+    }
+
+    /**
+     * The Support overview (dashboard /dashboard/support-overview). Staff and
+     * support agents; agents see the same team-wide figures, as they already
+     * see every ticket.
+     *
+     * Body: from_date, to_date (yyyy-mm-dd; both empty = all time),
+     * agent_id (0 = everyone), priority (1 / 10 / 90; empty = any).
+     * "In range" counts use each event's own time: created (post_date),
+     * assigned (cstore_assigned_at), closed (cstore_closed_at). The backlog is
+     * as of now. Top performers ignore agent_id, so the board stays whole.
+     */
+    public function get_support_stats($request)
+    {
+        $auth = $this->auth($request, false);
+        if (is_wp_error($auth)) return $auth;
+
+        global $wpdb;
+        $body = $this->body($request);
+
+        $ymd  = function ($v) {
+            $v = substr(sanitize_text_field((string) $v), 0, 10);
+            return preg_match('/^\d{4}-\d{2}-\d{2}$/', $v) ? $v : '';
+        };
+        $from_date = $ymd($body['from_date'] ?? '');
+        $to_date   = $ymd($body['to_date'] ?? '');
+        if ($from_date && $to_date && $from_date > $to_date) [$from_date, $to_date] = [$to_date, $from_date];
+        $from = $from_date ? $from_date . ' 00:00:00' : '';
+        $to   = $to_date ? $to_date . ' 23:59:59' : '';
+
+        $agent_id = absint($body['agent_id'] ?? 0);
+        $priority = isset($body['priority']) && in_array((int) $body['priority'], [1, 10, 90], true) ? (int) $body['priority'] : 0;
+
+        $t = $this->tickets_sql();
+        $pf = $priority ? " AND t.priority = $priority" : '';
+
+        /* "AND <col> within range" plus its params. */
+        $range = function ($col) use ($from, $to) {
+            $sql = ''; $params = [];
+            if ($from) { $sql .= " AND $col >= %s"; $params[] = $from; }
+            if ($to)   { $sql .= " AND $col <= %s"; $params[] = $to; }
+            return [$sql, $params];
+        };
+        $q = function ($sql, $params) use ($wpdb) {
+            return $params ? $wpdb->prepare($sql, $params) : $sql;
+        };
+
+        /* Created in range (for one agent: those now assigned to them). */
+        [$cr, $cp] = $range('t.created');
+        $ca = $agent_id ? " AND t.assigned_to = $agent_id" : '';
+        $created = $wpdb->get_row($q(
+            "SELECT COUNT(*) n, SUM(t.priority >= 90) urgent_n, SUM(t.status = 'closed') closed_n,
+                    SUM(t.priority = 1) p1, SUM(t.priority = 10) p10, SUM(t.priority = 90) p90
+             FROM ($t) t WHERE 1=1 $pf $ca $cr", $cp
+        ), ARRAY_A);
+
+        /* Closed in range. */
+        [$xr, $xp] = $range('t.closed_at');
+        $xa = $agent_id ? " AND t.closed_by = $agent_id" : '';
+        $closed = $wpdb->get_row($q(
+            "SELECT COUNT(*) n,
+                    AVG(TIMESTAMPDIFF(MINUTE, t.created, t.closed_at)) avg_resolution,
+                    AVG(TIMESTAMPDIFF(MINUTE, COALESCE(t.assigned_at, t.created), t.closed_at)) avg_handle
+             FROM ($t) t WHERE t.status = 'closed' AND t.closed_at IS NOT NULL $pf $xa $xr", $xp
+        ), ARRAY_A);
+
+        /* Assigned in range: how long tickets waited for an owner. */
+        [$ar, $ap] = $range('t.assigned_at');
+        $assigned = $wpdb->get_row($q(
+            "SELECT COUNT(*) n, AVG(GREATEST(0, TIMESTAMPDIFF(MINUTE, t.created, t.assigned_at))) avg_pickup
+             FROM ($t) t WHERE t.assigned_at IS NOT NULL AND t.assigned_to > 0 $pf $ca $ar", $ap
+        ), ARRAY_A);
+
+        /* Backlog now. */
+        $backlog = $wpdb->get_row(
+            "SELECT SUM(t.status = 'open') open_n, SUM(t.status = 'processing') processing_n,
+                    SUM(t.priority >= 90) urgent_n, SUM(t.assigned_to = 0) unassigned_n,
+                    MIN(t.created) oldest
+             FROM ($t) t WHERE t.status <> 'closed' $pf $ca",
+            ARRAY_A
+        );
+
+        /* Created / closed per bucket: days, or months over long ranges. */
+        $span_start = $from_date ?: substr((string) $wpdb->get_var("SELECT MIN(t.created) FROM ($t) t WHERE 1=1 $pf"), 0, 10);
+        $span_end   = $to_date ?: current_time('Y-m-d');
+        $series = [];
+        $monthly = false;
+        if ($span_start) {
+            $days = (int) floor((strtotime($span_end) - strtotime($span_start)) / DAY_IN_SECONDS) + 1;
+            $monthly = $days > 92;
+            $fmt = $monthly ? '%Y-%m' : '%Y-%m-%d';
+
+            /* DATE_FORMAT's % signs would upset prepare(), so they are escaped when it runs. */
+            $created_rows = $wpdb->get_results($q(
+                "SELECT DATE_FORMAT(t.created, '" . ($cp ? str_replace('%', '%%', $fmt) : $fmt) . "') d, COUNT(*) n FROM ($t) t WHERE 1=1 $pf $ca $cr GROUP BY d", $cp
+            ), ARRAY_A);
+            $closed_rows = $wpdb->get_results($q(
+                "SELECT DATE_FORMAT(t.closed_at, '" . ($xp ? str_replace('%', '%%', $fmt) : $fmt) . "') d, COUNT(*) n FROM ($t) t
+                 WHERE t.status = 'closed' AND t.closed_at IS NOT NULL $pf $xa $xr GROUP BY d", $xp
+            ), ARRAY_A);
+            $cmap = array_column($created_rows, 'n', 'd');
+            $xmap = array_column($closed_rows, 'n', 'd');
+
+            $cursor = strtotime($monthly ? substr($span_start, 0, 7) . '-01' : $span_start);
+            $end = strtotime($span_end);
+            for ($i = 0; $cursor <= $end && $i < 400; $i++) {
+                $key = $monthly ? date('Y-m', $cursor) : date('Y-m-d', $cursor);
+                $series[] = ['date' => $key, 'created' => (int) ($cmap[$key] ?? 0), 'closed' => (int) ($xmap[$key] ?? 0)];
+                $cursor = $monthly ? strtotime('+1 month', $cursor) : strtotime('+1 day', $cursor);
+            }
+        }
+
+        /* Top performers: closed in range, then fastest. */
+        $board = $wpdb->get_results($q(
+            "SELECT t.closed_by id, COUNT(*) closed_n, SUM(t.priority >= 90) urgent_n,
+                    AVG(TIMESTAMPDIFF(MINUTE, COALESCE(t.assigned_at, t.created), t.closed_at)) avg_minutes
+             FROM ($t) t WHERE t.status = 'closed' AND t.closed_by > 0 AND t.closed_at IS NOT NULL $pf $xr
+             GROUP BY t.closed_by ORDER BY closed_n DESC, avg_minutes ASC LIMIT 10", $xp
+        ), ARRAY_A);
+        $open_by = $wpdb->get_results(
+            "SELECT t.assigned_to id, COUNT(*) n FROM ($t) t WHERE t.status <> 'closed' AND t.assigned_to > 0 $pf GROUP BY t.assigned_to",
+            ARRAY_A
+        );
+        $open_map = array_column($open_by, 'n', 'id');
+
+        $person = function ($u) {
+            if (!$u) return null;
+            $availability = (string) get_user_meta($u->ID, 'cstore_agent_availability', true);
+            return [
+                'id'     => (int) $u->ID,
+                'name'   => $u->display_name,
+                'avatar' => get_avatar_url($u->user_email, ['size' => 64]),
+                'availability' => in_array($availability, self::AVAILABILITY, true) ? $availability : 'offline',
+            ];
+        };
+
+        $top = [];
+        foreach ($board as $r) {
+            $p = $person(get_user_by('id', (int) $r['id']));
+            if (!$p) continue;
+            $top[] = array_merge($p, [
+                'closed'      => (int) $r['closed_n'],
+                'urgent'      => (int) $r['urgent_n'],
+                'avg_minutes' => $r['avg_minutes'] !== null ? (int) round($r['avg_minutes']) : null,
+                'open'        => (int) ($open_map[$r['id']] ?? 0),
+            ]);
+        }
+
+        /* Everyone with the agent role, for the filter and availability. */
+        $agents = [];
+        $availability = ['online' => 0, 'away' => 0, 'offline' => 0];
+        foreach (get_users(['role' => self::AGENT_ROLE, 'number' => 500, 'orderby' => 'display_name']) as $u) {
+            $p = $person($u);
+            $agents[] = ['id' => $p['id'], 'name' => $p['name'], 'availability' => $p['availability'], 'open' => (int) ($open_map[$u->ID] ?? 0)];
+            $availability[$p['availability']]++;
+        }
+
+        /* Latest tickets in range, with their owner. */
+        $recent = $wpdb->get_results($q(
+            "SELECT t.id, t.title, t.created, t.status, t.priority, t.assigned_to, t.closed_at
+             FROM ($t) t WHERE 1=1 $pf $ca $cr ORDER BY t.created DESC LIMIT 8", $cp
+        ), ARRAY_A);
+        $names = [];
+        foreach ($recent as &$r) {
+            $aid = (int) $r['assigned_to'];
+            if ($aid && !isset($names[$aid])) { $u = get_user_by('id', $aid); $names[$aid] = $u ? $u->display_name : ''; }
+            $r['assignee'] = $aid ? $names[$aid] : '';
+        }
+        unset($r);
+
+        /* Oldest waiting for an owner (none when one agent is picked). */
+        $waiting = $agent_id ? [] : $wpdb->get_results(
+            "SELECT t.id, t.title, t.created, t.status, t.priority FROM ($t) t
+             WHERE t.status <> 'closed' AND t.assigned_to = 0 $pf ORDER BY t.priority DESC, t.created ASC LIMIT 5",
+            ARRAY_A
+        );
+
+        $created_n = (int) ($created['n'] ?? 0);
+        $mins = function ($v) { return $v !== null && $v !== '' ? (int) round($v) : null; };
+
+        $this->respond([
+            'status'    => 'success',
+            'from_date' => $from_date,
+            'to_date'   => $to_date,
+            'is_staff'  => $this->is_staff($auth),
+            'created'   => $created_n,
+            'created_urgent' => (int) ($created['urgent_n'] ?? 0),
+            'created_by_priority' => ['1' => (int) ($created['p1'] ?? 0), '10' => (int) ($created['p10'] ?? 0), '90' => (int) ($created['p90'] ?? 0)],
+            /* Of the tickets created in range, the share closed by now. */
+            'resolution_rate' => $created_n ? round(100 * (int) $created['closed_n'] / $created_n, 1) : 0,
+            'closed'    => (int) ($closed['n'] ?? 0),
+            'avg_resolution_minutes' => $mins($closed['avg_resolution'] ?? null),
+            'avg_handle_minutes'     => $mins($closed['avg_handle'] ?? null),
+            'assigned'  => (int) ($assigned['n'] ?? 0),
+            'avg_pickup_minutes'     => $mins($assigned['avg_pickup'] ?? null),
+            'backlog'   => [
+                'open'       => (int) ($backlog['open_n'] ?? 0),
+                'processing' => (int) ($backlog['processing_n'] ?? 0),
+                'urgent'     => (int) ($backlog['urgent_n'] ?? 0),
+                'unassigned' => (int) ($backlog['unassigned_n'] ?? 0),
+                'oldest'     => $backlog['oldest'] ?? null,
+            ],
+            'series_unit'    => $monthly ? 'month' : 'day',
+            'series'         => $series,
+            'top_performers' => $top,
+            'agents'         => $agents,
+            'availability'   => $availability,
+            'recent'         => $recent ?: [],
+            'unassigned'     => $waiting ?: [],
         ]);
     }
 

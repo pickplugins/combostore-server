@@ -21,6 +21,44 @@ class ComboStoreRegister
 
     public function __construct() {}
 
+    /**
+     * The digits that identify a phone number, for comparing numbers typed
+     * differently: formatting dropped, and the last 10 digits kept when there
+     * are more, so "+880 1712-345678" and "01712345678" match.
+     */
+    public static function phone_key($phone)
+    {
+        $digits = preg_replace('/\D+/', '', (string) $phone);
+        return strlen($digits) > 10 ? substr($digits, -10) : $digits;
+    }
+
+    /**
+     * Whether another account already has this phone number (user meta
+     * "phone"), ignoring formatting. $exclude_user_id skips the account
+     * itself, for a profile edit.
+     */
+    public static function phone_taken($phone, $exclude_user_id = 0)
+    {
+        global $wpdb;
+
+        $key = self::phone_key($phone);
+        if (strlen($key) < 6) return false;
+
+        /* Narrowed in SQL to values holding the last 4 digits in order (with
+           any formatting between them), then compared properly in PHP. */
+        $pattern = '%' . implode('%', str_split(substr($key, -4))) . '%';
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT user_id, meta_value FROM {$wpdb->usermeta} WHERE meta_key = 'phone' AND meta_value LIKE %s",
+            $pattern
+        ));
+
+        foreach ($rows as $row) {
+            if ((int) $row->user_id === (int) $exclude_user_id) continue;
+            if (self::phone_key($row->meta_value) === $key) return true;
+        }
+        return false;
+    }
+
     function create_user($args)
     {
 
@@ -34,16 +72,24 @@ class ComboStoreRegister
 
 
 
+        /*
+         * One account per phone number. Sign-in by phone (OTP,
+         * get_user_id_by_phone) refuses a number two accounts share, so a
+         * duplicate locks both out. The mobile sign-up used to look in meta
+         * "mobile", which nothing writes (the number is saved as "phone"),
+         * and the email sign-up did not look at all.
+         */
+        $mobile = trim((string) $mobile);
+        if ($mobile !== '' && self::phone_taken($mobile)) {
+            return wp_json_encode([
+                'error' => true,
+                /* Lets a form show the message under its phone field. */
+                'field' => 'phone',
+                'messages' => ['This phone number is already registered. Sign in instead, or use a different number.'],
+            ]);
+        }
+
         if ($registerBy == 'mobile') {
-
-            $blogusers = get_users('meta_value=' . $mobile . '&meta_key=mobile');
-
-            if (count($blogusers) > 0) {
-                $response['error'] = true;
-                $response['messages'] = ['Mobile number already exists.'];
-                return wp_json_encode($response);
-            }
-
 
             if (empty($mobile)) {
                 $response['error'] = true;

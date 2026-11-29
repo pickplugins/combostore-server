@@ -69,17 +69,18 @@ class ComboStoreGeoIp
         $ip = $remote;
 
         if ($remote !== '' && self::is_cloudflare($remote)) {
+            /* Through Cloudflare, so its header names the shopper's address
+               (REMOTE_ADDR is Cloudflare's edge). */
+            $connecting = isset($_SERVER['HTTP_CF_CONNECTING_IP']) ? trim(wp_unslash($_SERVER['HTTP_CF_CONNECTING_IP'])) : '';
+            if (filter_var($connecting, FILTER_VALIDATE_IP)) {
+                $ip = $connecting;
+            }
+
             $header = isset($_SERVER['HTTP_CF_IPCOUNTRY']) ? strtoupper(trim(wp_unslash($_SERVER['HTTP_CF_IPCOUNTRY']))) : '';
 
             /* XX = unknown, T1 = Tor: neither is a country. */
             if (preg_match('/^[A-Z]{2}$/', $header) && !in_array($header, ['XX', 'T1'], true)) {
-                return ['country' => $header, 'ip' => $remote, 'source' => 'cloudflare', 'error' => ''];
-            }
-
-            /* Through Cloudflare, so its header names the shopper's address. */
-            $connecting = isset($_SERVER['HTTP_CF_CONNECTING_IP']) ? trim(wp_unslash($_SERVER['HTTP_CF_CONNECTING_IP'])) : '';
-            if (filter_var($connecting, FILTER_VALIDATE_IP)) {
-                $ip = $connecting;
+                return ['country' => $header, 'ip' => $ip, 'source' => 'cloudflare', 'error' => ''];
             }
         }
 

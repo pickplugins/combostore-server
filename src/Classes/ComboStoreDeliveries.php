@@ -299,7 +299,20 @@ class ComboStoreDeliveries
         global $wpdb;
         $table = $wpdb->prefix . "cstore_deliveries_trackings";
 
-
+        /*
+            Courier webhooks send the consignment and order, not our delivery
+            id, so their rows were saved with delivery_id 0 and never showed
+            in the delivery's Trackings tab. Find the delivery they are about.
+        */
+        if (!absint($delivery_id) && $consignment_id !== '') {
+            $sql  = "SELECT id FROM {$wpdb->prefix}cstore_deliveries WHERE consignment_id = %s";
+            $args = [$consignment_id];
+            if (absint($order_id)) {
+                $sql   .= " AND order_id = %d";
+                $args[] = absint($order_id);
+            }
+            $delivery_id = (int) $wpdb->get_var($wpdb->prepare($sql . " ORDER BY id DESC LIMIT 1", $args));
+        }
 
         // Insert data
         $data = array(

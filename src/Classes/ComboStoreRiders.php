@@ -50,7 +50,7 @@ class ComboStoreRiders
 
     public function register_routes()
     {
-        foreach (['get_riders_summary', 'get_rider_overview', 'update_rider_details'] as $route) {
+        foreach (['get_riders_summary', 'get_rider_overview', 'get_delivery_stats', 'update_rider_details'] as $route) {
             register_rest_route('combo-store/v2', '/' . $route, array(
                 'methods'  => 'POST',
                 'callback' => array($this, $route),
@@ -62,7 +62,11 @@ class ComboStoreRiders
 
     /* ---------------------------------------------------------------- */
 
-    private function auth($request)
+    /**
+     * $rider_cap: also let a rider in when they hold this capability (they
+     * then see their own deliveries only - the caller scopes the query).
+     */
+    private function auth($request, $rider_cap = '')
     {
         $token = $request->get_header('Authorization');
         if (!$token) {
@@ -77,7 +81,8 @@ class ComboStoreRiders
         $user_id = $decoded->sub ?? $decoded->user_id ?? $decoded->data->user->id ?? null;
         $user    = $user_id ? get_user_by('id', $user_id) : null;
 
-        if (!$user || !array_intersect(self::STAFF_ROLES, (array) $user->roles)) {
+        $rider_ok = $user && $rider_cap && in_array('rider', (array) $user->roles, true) && $user->has_cap($rider_cap);
+        if (!$user || (!array_intersect(self::STAFF_ROLES, (array) $user->roles) && !$rider_ok)) {
             return new WP_Error('forbidden', 'You are not allowed to view rider data', array('status' => 403));
         }
         return $user;
@@ -294,6 +299,263 @@ class ComboStoreRiders
             'cod_to_collect' => round($cash_in_hand_active, 2),
             'active'       => $active ?: [],
             'recent'       => $recent ?: [],
+        ]);
+    }
+
+    /**
+     * The Delivery overview (dashboard /dashboard/delivery-overview). Staff see
+     * every delivery; a rider holding cstore_view_delivery_overview sees only
+     * their own, without the rider board.
+     *
+     * Body: from_date, to_date (yyyy-mm-dd; both empty = all time),
+     * rider_id (user id, "none" = own-rider deliveries without a rider, empty = all),
+     * courier ("own" = own riders, a courier slug, empty = all),
+     * status (in_progress | done | failed, empty = all).
+     *
+     * Range figures go by the delivery's start (d.datetime), as on the rider
+     * page; the chart's "delivered" line by the first delivered tracking. The
+     * in-hand figures (active, cash to collect, waiting) are as of now.
+     */
+    public function get_delivery_stats($request)
+    {
+        $auth = $this->auth($request, 'cstore_view_delivery_overview');
+        if (is_wp_error($auth)) return $auth;
+
+        global $wpdb;
+        $t    = $this->tables();
+        $body = $this->body($request);
+        $staff = (bool) array_intersect(self::STAFF_ROLES, (array) $auth->roles);
+
+        $ymd = function ($v) {
+            $v = substr(sanitize_text_field((string) $v), 0, 10);
+            return preg_match('/^\d{4}-\d{2}-\d{2}$/', $v) ? $v : '';
+        };
+        $from_date = $ymd($body['from_date'] ?? '');
+        $to_date   = $ymd($body['to_date'] ?? '');
+        if ($from_date && $to_date && $from_date > $to_date) [$from_date, $to_date] = [$to_date, $from_date];
+
+        $done   = $this->in_list(self::DONE_STATUSES);
+        $failed = $this->in_list(self::FAILED_STATUSES);
+        $own    = "d.courier IN ('', 'combostore')";
+        $cod    = $this->cod_sql();
+
+        /* Filters. Values are validated or escaped here, so the SQL below is built inline. */
+        $rider_sql = '';
+        $rider_raw = $body['rider_id'] ?? '';
+        if (!$staff) {
+            $rider_sql = ' AND d.rider_id = ' . (int) $auth->ID;
+        } elseif ($rider_raw === 'none') {
+            $rider_sql = " AND d.rider_id = 0 AND $own";
+        } elseif (absint($rider_raw)) {
+            $rider_sql = ' AND d.rider_id = ' . absint($rider_raw);
+        }
+
+        $courier = sanitize_key((string) ($body['courier'] ?? ''));
+        $courier_sql = $courier === 'own' ? " AND $own" : ($courier !== '' ? " AND LOWER(d.courier) = '" . esc_sql($courier) . "'" : '');
+
+        $group = (string) ($body['status'] ?? '');
+        $status_sql = [
+            'in_progress' => " AND d.status NOT IN ($done) AND d.status NOT IN ($failed)",
+            'done'        => " AND d.status IN ($done)",
+            'failed'      => " AND d.status IN ($failed)",
+        ][$group] ?? '';
+
+        $range = function ($col) use ($from_date, $to_date) {
+            $sql = '';
+            if ($from_date) $sql .= " AND $col >= '$from_date 00:00:00'";
+            if ($to_date)   $sql .= " AND $col <= '$to_date 23:59:59'";
+            return $sql;
+        };
+        $in_range = $range('d.datetime');
+        $scope    = $rider_sql . $courier_sql . $status_sql;
+        $done_join = "LEFT JOIN (SELECT delivery_id, MIN(datetime) done_at FROM {$t['trackings']} WHERE status IN ($done) GROUP BY delivery_id) dn ON dn.delivery_id = d.id";
+
+        /* Counts in range, by status. */
+        $counts = ['total' => 0, 'done' => 0, 'failed' => 0, 'active' => 0];
+        $statuses = [];
+        foreach ($wpdb->get_results("SELECT d.status, COUNT(*) n FROM {$t['deliveries']} d WHERE 1=1 $scope $in_range GROUP BY d.status", ARRAY_A) as $row) {
+            $n = (int) $row['n'];
+            $key = $row['status'] ?: 'unknown';
+            $statuses[$key] = ($statuses[$key] ?? 0) + $n;
+            $counts['total'] += $n;
+            if (in_array($row['status'], self::DONE_STATUSES, true)) $counts['done'] += $n;
+            elseif (in_array($row['status'], self::FAILED_STATUSES, true)) $counts['failed'] += $n;
+            else $counts['active'] += $n;
+        }
+        arsort($statuses);
+        $finished = $counts['done'] + $counts['failed'];
+
+        $avg_minutes = $wpdb->get_var(
+            "SELECT AVG(TIMESTAMPDIFF(MINUTE, d.datetime, dn.done_at)) FROM {$t['deliveries']} d $done_join
+             WHERE d.status IN ($done) AND dn.done_at >= d.datetime $scope $in_range"
+        );
+
+        $collected = (float) $wpdb->get_var(
+            "SELECT SUM($cod) FROM {$t['deliveries']} d JOIN {$t['orders']} o ON o.id = d.order_id
+             WHERE d.status IN ($done) $scope $in_range"
+        );
+
+        /* In hand now (any start date). The status filter is left out: these are in progress by definition. */
+        $now_scope = $rider_sql . $courier_sql;
+        $stuck_before = gmdate('Y-m-d H:i:s', current_time('timestamp') - 3 * DAY_IN_SECONDS);
+        $in_hand = $wpdb->get_row(
+            "SELECT COUNT(*) n, SUM($cod) cod_due, SUM(d.datetime < '$stuck_before') stuck_n,
+                    SUM(d.rider_id = 0 AND $own) waiting_n, MIN(d.datetime) oldest
+             FROM {$t['deliveries']} d LEFT JOIN {$t['orders']} o ON o.id = d.order_id
+             WHERE d.status NOT IN ($done) AND d.status NOT IN ($failed) $now_scope",
+            ARRAY_A
+        );
+
+        /* Started / delivered per bucket: days, or months over long ranges. */
+        $span_start = $from_date ?: substr((string) $wpdb->get_var("SELECT MIN(d.datetime) FROM {$t['deliveries']} d WHERE 1=1 $scope"), 0, 10);
+        $span_end   = $to_date ?: current_time('Y-m-d');
+        $series  = [];
+        $monthly = false;
+        if ($span_start) {
+            $days = (int) floor((strtotime($span_end) - strtotime($span_start)) / DAY_IN_SECONDS) + 1;
+            $monthly = $days > 92;
+            $fmt = $monthly ? '%Y-%m' : '%Y-%m-%d';
+            $done_time = 'COALESCE(dn.done_at, d.datetime)';
+
+            $started_rows = $wpdb->get_results(
+                "SELECT DATE_FORMAT(d.datetime, '$fmt') b, COUNT(*) n FROM {$t['deliveries']} d WHERE 1=1 $scope $in_range GROUP BY b", ARRAY_A
+            );
+            $done_rows = $wpdb->get_results(
+                "SELECT DATE_FORMAT($done_time, '$fmt') b, COUNT(*) n FROM {$t['deliveries']} d $done_join
+                 WHERE d.status IN ($done) $scope " . $range($done_time) . " GROUP BY b", ARRAY_A
+            );
+            $failed_rows = $wpdb->get_results(
+                "SELECT DATE_FORMAT(d.datetime, '$fmt') b, COUNT(*) n FROM {$t['deliveries']} d
+                 WHERE d.status IN ($failed) $scope $in_range GROUP BY b", ARRAY_A
+            );
+            $smap = array_column($started_rows, 'n', 'b');
+            $dmap = array_column($done_rows, 'n', 'b');
+            $fmap = array_column($failed_rows, 'n', 'b');
+
+            $cursor = strtotime($monthly ? substr($span_start, 0, 7) . '-01' : $span_start);
+            $end = strtotime($span_end);
+            for ($i = 0; $cursor <= $end && $i < 400; $i++) {
+                $key = $monthly ? date('Y-m', $cursor) : date('Y-m-d', $cursor);
+                $series[] = ['date' => $key, 'started' => (int) ($smap[$key] ?? 0), 'delivered' => (int) ($dmap[$key] ?? 0), 'failed' => (int) ($fmap[$key] ?? 0)];
+                $cursor = strtotime($monthly ? '+1 month' : '+1 day', $cursor);
+            }
+        }
+
+        /* By courier ("own" for own riders). */
+        $by_courier = $wpdb->get_results(
+            "SELECT CASE WHEN $own THEN 'own' ELSE LOWER(d.courier) END courier, COUNT(*) total,
+                    SUM(d.status IN ($done)) done, SUM(d.status IN ($failed)) failed
+             FROM {$t['deliveries']} d WHERE 1=1 $scope $in_range GROUP BY 1 ORDER BY total DESC",
+            ARRAY_A
+        );
+        foreach ($by_courier as &$c) { $c['total'] = (int) $c['total']; $c['done'] = (int) $c['done']; $c['failed'] = (int) $c['failed']; }
+        unset($c);
+
+        $person = function ($u) {
+            $availability = (string) get_user_meta($u->ID, 'cstore_rider_availability', true);
+            return [
+                'id'     => (int) $u->ID,
+                'name'   => $u->display_name,
+                'avatar' => get_avatar_url($u->user_email, ['size' => 64]),
+                'availability' => in_array($availability, self::AVAILABILITY, true) ? $availability : 'available',
+            ];
+        };
+
+        $active_by = array_column($wpdb->get_results(
+            "SELECT d.rider_id id, COUNT(*) n FROM {$t['deliveries']} d
+             WHERE d.rider_id > 0 AND d.status NOT IN ($done) AND d.status NOT IN ($failed) $courier_sql GROUP BY d.rider_id",
+            ARRAY_A
+        ), 'n', 'id');
+
+        /* Top riders (staff only): delivered in range, then success rate. The rider filter is left out. */
+        $top = [];
+        $riders = [];
+        $availability = ['available' => 0, 'busy' => 0, 'off_duty' => 0];
+        if ($staff) {
+            $board = $wpdb->get_results(
+                "SELECT d.rider_id id, COUNT(*) total, SUM(d.status IN ($done)) done, SUM(d.status IN ($failed)) failed,
+                        AVG(CASE WHEN d.status IN ($done) AND dn.done_at >= d.datetime THEN TIMESTAMPDIFF(MINUTE, d.datetime, dn.done_at) END) avg_minutes,
+                        SUM(CASE WHEN d.status IN ($done) THEN $cod ELSE 0 END) cod_collected
+                 FROM {$t['deliveries']} d $done_join LEFT JOIN {$t['orders']} o ON o.id = d.order_id
+                 WHERE d.rider_id > 0 $courier_sql $status_sql $in_range
+                 GROUP BY d.rider_id ORDER BY done DESC, failed ASC, total DESC LIMIT 10",
+                ARRAY_A
+            );
+            foreach ($board as $r) {
+                $u = get_user_by('id', (int) $r['id']);
+                if (!$u) continue;
+                $fin = (int) $r['done'] + (int) $r['failed'];
+                $top[] = array_merge($person($u), [
+                    'total'  => (int) $r['total'],
+                    'done'   => (int) $r['done'],
+                    'failed' => (int) $r['failed'],
+                    'success_rate'  => $fin ? round((int) $r['done'] / $fin * 100, 1) : null,
+                    'avg_minutes'   => $r['avg_minutes'] !== null ? (int) round($r['avg_minutes']) : null,
+                    'cod_collected' => round((float) $r['cod_collected'], 2),
+                    'active' => (int) ($active_by[$r['id']] ?? 0),
+                ]);
+            }
+
+            foreach (get_users(['role' => 'rider', 'number' => 500, 'orderby' => 'display_name']) as $u) {
+                $p = $person($u);
+                $riders[] = ['id' => $p['id'], 'name' => $p['name'], 'availability' => $p['availability'], 'active' => (int) ($active_by[$u->ID] ?? 0)];
+                $availability[$p['availability']]++;
+            }
+        }
+
+        /* Latest deliveries in range, and own-rider ones waiting for a rider. */
+        $select = "d.id, d.order_id, d.rider_id, d.courier, d.status, d.tracking_code, d.datetime,
+                   o.id AS order_exists, o.billing_name, COALESCE(NULLIF(o.shipping_city, ''), o.billing_city) city,
+                   o.total_amount, o.payment_method, ($cod) AS cod_due";
+        $recent = $wpdb->get_results(
+            "SELECT $select FROM {$t['deliveries']} d LEFT JOIN {$t['orders']} o ON o.id = d.order_id
+             WHERE 1=1 $scope $in_range ORDER BY d.datetime DESC, d.id DESC LIMIT 8",
+            ARRAY_A
+        );
+        $names = [];
+        foreach ($recent as &$r) {
+            $rid = (int) $r['rider_id'];
+            if ($rid && !isset($names[$rid])) { $u = get_user_by('id', $rid); $names[$rid] = $u ? $u->display_name : ''; }
+            $r['rider_name'] = $rid ? $names[$rid] : '';
+        }
+        unset($r);
+
+        $waiting = $staff && $rider_raw === '' ? $wpdb->get_results(
+            "SELECT $select FROM {$t['deliveries']} d LEFT JOIN {$t['orders']} o ON o.id = d.order_id
+             WHERE d.rider_id = 0 AND $own AND d.status NOT IN ($done) AND d.status NOT IN ($failed) $courier_sql
+             ORDER BY d.datetime ASC LIMIT 5",
+            ARRAY_A
+        ) : [];
+
+        $this->respond([
+            'status'        => 'success',
+            'from_date'     => $from_date,
+            'to_date'       => $to_date,
+            'is_staff'      => $staff,
+            'counts'        => $counts,
+            'statuses'      => $statuses,
+            'success_rate'  => $finished ? round($counts['done'] / $finished * 100, 1) : null,
+            'avg_minutes'   => $avg_minutes !== null ? (int) round($avg_minutes) : null,
+            'cod_collected' => round($collected, 2),
+            'in_hand'       => [
+                'active'  => (int) ($in_hand['n'] ?? 0),
+                'cod_due' => round((float) ($in_hand['cod_due'] ?? 0), 2),
+                'stuck'   => (int) ($in_hand['stuck_n'] ?? 0),
+                'waiting' => (int) ($in_hand['waiting_n'] ?? 0),
+                'oldest'  => $in_hand['oldest'] ?? null,
+            ],
+            'series_unit'   => $monthly ? 'month' : 'day',
+            'series'        => $series,
+            'by_courier'    => $by_courier ?: [],
+            /* Every courier used so far (a rider: on their deliveries), for the filter. */
+            'couriers'      => array_values(array_filter($wpdb->get_col(
+                "SELECT DISTINCT CASE WHEN $own THEN 'own' ELSE LOWER(d.courier) END FROM {$t['deliveries']} d WHERE 1=1" . ($staff ? '' : $rider_sql)
+            ))),
+            'top_riders'    => $top,
+            'riders'        => $riders,
+            'availability'  => $availability,
+            'recent'        => $recent ?: [],
+            'waiting'       => $waiting ?: [],
         ]);
     }
 

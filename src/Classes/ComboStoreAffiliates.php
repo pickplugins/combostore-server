@@ -20,6 +20,12 @@ use Firebase\JWT\Key;
  *  - administrator / store_manager: everything, read and write.
  *  - affiliate: read-only, and only the rows of their own affiliate account(s).
  *
+ * Sign-up applications: a visitor who joins as an affiliate on the storefront
+ * (ComboStoreRest::register_user) while approval is required gets a plain
+ * customer account plus user meta cstore_affiliate_application = pending. They
+ * hold no affiliate role, so every route here refuses them until a manager
+ * approves (decide_affiliate_application adds the role); see "Applications".
+ *
  * Every route is POST with a Bearer JWT, the same as the rest of combo-store/v2.
  */
 class ComboStoreAffiliates
@@ -48,6 +54,10 @@ class ComboStoreAffiliates
         add_action('combo_store_affiliate_payout_requested', array($this, 'email_payout_request'));
         add_action('combo_store_affiliate_payout_paid', array($this, 'email_payout_paid'));
         add_action('combo_store_affiliate_payout_request_cancelled', array($this, 'email_payout_request_cancelled'));
+
+        add_action('combo_store_affiliate_application_submitted', array($this, 'email_application_submitted'));
+        add_action('combo_store_affiliate_application_submitted', array($this, 'email_application_received'));
+        add_action('combo_store_affiliate_application_decided', array($this, 'email_application_decided'));
     }
 
     const SCHEMA_VERSION = 2;
@@ -123,6 +133,10 @@ class ComboStoreAffiliates
 
             'request_affiliate_payout',
             'cancel_affiliate_payout_request',
+
+            'get_affiliate_applications',
+            'decide_affiliate_application',
+            'apply_for_affiliate',
         ];
 
         foreach ($routes as $route) {
@@ -1887,5 +1901,572 @@ class ComboStoreAffiliates
         if (is_wp_error($auth)) return $auth;
 
         $this->respond($this->delete_ids($this->tables()['payouts'], $request));
+    }
+
+
+    /* ------------------------------------------------------------------ */
+    /* Applications (affiliate sign-ups waiting for approval)              */
+    /* ------------------------------------------------------------------ */
+
+    /* pending | approved | rejected, on the applicant's user. */
+    const APPLICATION_META = 'cstore_affiliate_application';
+    const APPLIED_AT_META  = 'cstore_affiliate_applied_at';
+    const DECIDED_AT_META  = 'cstore_affiliate_decided_at';
+    const DECIDED_BY_META  = 'cstore_affiliate_decided_by';
+    const APPLICATION_STATUSES = ['pending', 'approved', 'rejected'];
+
+    /**
+     * Settings > Affiliates "Approve new affiliate sign-ups"
+     * (affiliates.signupApproval). On unless saved as false.
+     */
+    public static function signup_needs_approval()
+    {
+        $settings = get_option('combo_store_settings', []);
+        $needed   = !(is_array($settings) && isset($settings['affiliates']['signupApproval']) && $settings['affiliates']['signupApproval'] === false);
+
+        return (bool) apply_filters('combo_store_affiliate_signup_needs_approval', $needed);
+    }
+
+    /**
+     * Files a sign-up as an application. The user keeps the role they were
+     * created with (customer); nothing affiliate is granted here.
+     */
+    public static function open_application($user_id, $source = 'signup', $note = '')
+    {
+        $user_id = absint($user_id);
+        if (!$user_id || !get_user_by('id', $user_id)) return false;
+
+        update_user_meta($user_id, self::APPLICATION_META, 'pending');
+        update_user_meta($user_id, self::APPLIED_AT_META, current_time('mysql'));
+        update_user_meta($user_id, self::SOURCE_META, $source === 'account' ? 'account' : 'signup');
+        if ($note !== '') {
+            update_user_meta($user_id, self::NOTE_META, $note);
+        } else {
+            delete_user_meta($user_id, self::NOTE_META);
+        }
+        delete_user_meta($user_id, self::DECIDED_AT_META);
+        delete_user_meta($user_id, self::DECIDED_BY_META);
+        /* A new application starts clean: the last rejection's message no longer applies. */
+        delete_user_meta($user_id, self::REJECTION_MESSAGE_META);
+
+        do_action('combo_store_affiliate_application_submitted', ['user_id' => $user_id]);
+        return true;
+    }
+
+    /* signup (joined as an affiliate) | account (an existing customer applied), and their optional note. */
+    const SOURCE_META = 'cstore_affiliate_application_source';
+    const NOTE_META   = 'cstore_affiliate_application_note';
+    const NOTE_MAX    = 1000;
+
+    /* Roles that may apply from their account: shoppers only, never staff. */
+    const SELF_APPLY_ROLES = ['customer', 'subscriber'];
+
+    /**
+     * Why nobody may join as an affiliate by themselves right now, or ''.
+     * The store must allow it (Settings > Affiliates "Affiliate sign-up",
+     * affiliates.allowSignup === true), and the affiliate role must hold
+     * nothing beyond `read` and its own menus - if a plugin or a manual edit
+     * gave it more, self-joining stops rather than hand that out.
+     * Shared by the storefront sign-up (ComboStoreRest::public_signup_refusal)
+     * and apply_for_affiliate.
+     */
+    public static function self_join_refusal()
+    {
+        $settings = get_option('combo_store_settings', []);
+        if (!(is_array($settings) && ($settings['affiliates']['allowSignup'] ?? false) === true)) {
+            return 'Affiliate sign-up is closed right now.';
+        }
+
+        $role_obj = get_role('affiliate');
+        if (!$role_obj) return 'Unknown role.';
+
+        $allowed = array_merge(['read', 'level_0'], ComboStoreRolePermissions::eligible_caps('affiliate'));
+        foreach ((array) $role_obj->capabilities as $cap => $granted) {
+            if ($granted && !in_array($cap, $allowed, true)) {
+                return 'This kind of account cannot be created from the sign-up form.';
+            }
+        }
+
+        return '';
+    }
+
+    /* Default days a rejected applicant waits before applying again; see reapply_days(). */
+    const REAPPLY_DAYS = 30;
+    const REAPPLY_DAYS_MAX = 365;
+
+    /* When the last rejection was, kept on a re-application so reviewers can see it. */
+    const PREVIOUS_REJECTION_META = 'cstore_affiliate_previous_rejection';
+
+    /* The store's message to the applicant with their rejection (plain text, sanitize_textarea_field). */
+    const REJECTION_MESSAGE_META = 'cstore_affiliate_rejection_message';
+
+    /**
+     * Settings > Affiliates "Reapply after (days)" (affiliates.reapplyDays).
+     * Empty or unset uses REAPPLY_DAYS (30); 0 lets them apply again at
+     * once; kept within 0-365. The filter combo_store_affiliate_reapply_days
+     * still has the last word.
+     */
+    public static function reapply_days()
+    {
+        $settings = get_option('combo_store_settings', []);
+        $raw      = is_array($settings) ? ($settings['affiliates']['reapplyDays'] ?? '') : '';
+
+        $days = ($raw === '' || $raw === null || !is_numeric($raw)) ? self::REAPPLY_DAYS : (int) $raw;
+        $days = min(self::REAPPLY_DAYS_MAX, max(0, $days));
+
+        return max(0, (int) apply_filters('combo_store_affiliate_reapply_days', $days));
+    }
+
+    /**
+     * For a rejected applicant: when they may apply again (site time,
+     * 'Y-m-d H:i:s'), or '' once they may. Counted from the rejection
+     * (decided_at); a rejection with no date never blocks.
+     */
+    public static function reapply_from($user_id)
+    {
+        if ((string) get_user_meta($user_id, self::APPLICATION_META, true) !== 'rejected') return '';
+
+        $decided = strtotime((string) get_user_meta($user_id, self::DECIDED_AT_META, true));
+        if (!$decided) return '';
+
+        /* Both sides are site-time strings read the same way, so the zone cancels out. */
+        $from = $decided + self::reapply_days() * DAY_IN_SECONDS;
+        return $from > strtotime(current_time('mysql')) ? gmdate('Y-m-d H:i:s', $from) : '';
+    }
+
+    /**
+     * Why this signed-in user may not apply from their account, or ''.
+     * Shoppers only (SELF_APPLY_ROLES); not affiliates already; not while an
+     * application waits; after a rejection, only once REAPPLY_DAYS have
+     * passed (a manager can still approve the old application any time).
+     */
+    public static function apply_refusal($user)
+    {
+        if (!$user || !$user->exists()) return 'Please sign in first.';
+
+        $roles = (array) $user->roles;
+        if (in_array('affiliate', $roles, true)) return 'You are already an affiliate.';
+        if (!$roles || array_diff($roles, self::SELF_APPLY_ROLES)) return 'Only customer accounts can apply to become an affiliate.';
+
+        $status = (string) get_user_meta($user->ID, self::APPLICATION_META, true);
+        if ($status === 'pending') return 'Your application is already waiting for approval.';
+        if ($status === 'approved') return 'Your application was already approved.';
+        if ($status === 'rejected') {
+            $from = self::reapply_from($user->ID);
+            if ($from !== '') {
+                return sprintf('Your earlier application was not approved. You can apply again from %s.', mysql2date(get_option('date_format'), $from));
+            }
+        }
+
+        return self::self_join_refusal();
+    }
+
+    /**
+     * Any signed-in shopper. Body: note (optional: website, social profiles,
+     * how they will promote). With approval on, files a pending application
+     * like the sign-up does; with it off, they become an affiliate now.
+     */
+    public function apply_for_affiliate($request)
+    {
+        $user = $this->token_user($request);
+        if (is_wp_error($user)) return $user;
+
+        $refusal = self::apply_refusal($user);
+        if ($refusal) {
+            $this->respond(['status' => 'error', 'message' => $refusal]);
+        }
+
+        $body = $this->body($request);
+        $note = isset($body['note']) ? sanitize_textarea_field((string) $body['note']) : '';
+        if (function_exists('mb_substr')) $note = mb_substr($note, 0, self::NOTE_MAX);
+
+        /*
+            A re-application after a rejection. Claimed with a compare-and-set
+            (rejected -> pending), so a double click or two tabs cannot file
+            it twice or send the store two emails. The old rejection date is
+            kept for the reviewer.
+        */
+        if ((string) get_user_meta($user->ID, self::APPLICATION_META, true) === 'rejected') {
+            $rejected_at = (string) get_user_meta($user->ID, self::DECIDED_AT_META, true);
+            if (!update_user_meta($user->ID, self::APPLICATION_META, 'pending', 'rejected')) {
+                $this->respond(['status' => 'error', 'message' => 'Your application has already been sent.']);
+            }
+            update_user_meta($user->ID, self::PREVIOUS_REJECTION_META, $rejected_at ?: current_time('mysql'));
+        }
+
+        if (self::signup_needs_approval()) {
+            self::open_application($user->ID, 'account', $note);
+        } else {
+            /* No review step: joined now, recorded as approved by themselves. */
+            update_user_meta($user->ID, self::APPLICATION_META, 'approved');
+            update_user_meta($user->ID, self::APPLIED_AT_META, current_time('mysql'));
+            update_user_meta($user->ID, self::DECIDED_AT_META, current_time('mysql'));
+            update_user_meta($user->ID, self::SOURCE_META, 'account');
+            if ($note !== '') update_user_meta($user->ID, self::NOTE_META, $note);
+            delete_user_meta($user->ID, self::REJECTION_MESSAGE_META);
+            $user->add_role('affiliate');
+            $this->ensure_account((int) $user->ID);
+        }
+
+        clean_user_cache($user->ID);
+        $fresh = get_user_by('id', $user->ID);
+
+        $this->respond([
+            'status'      => 'success',
+            'application' => [
+                'status'     => (string) get_user_meta($user->ID, self::APPLICATION_META, true),
+                'applied_at' => (string) get_user_meta($user->ID, self::APPLIED_AT_META, true),
+                'decided_at' => (string) get_user_meta($user->ID, self::DECIDED_AT_META, true),
+            ],
+            'roles'       => array_values((array) $fresh->roles),
+        ]);
+    }
+
+    /** The token's user, for routes any signed-in user may call (auth() wants affiliates or managers). */
+    private function token_user($request)
+    {
+        $token = $request->get_header('Authorization');
+        if (!$token) {
+            return new WP_Error('missing_token', 'Authorization token is required', array('status' => 401));
+        }
+
+        try {
+            $decoded = JWT::decode(str_replace('Bearer ', '', $token), new Key(JWT_AUTH_SECRET_KEY, 'HS256'));
+        } catch (Exception $e) {
+            return new WP_Error('invalid_token', 'Invalid or expired token', array('status' => 401));
+        }
+
+        $user_id = $decoded->sub ?? $decoded->user_id ?? $decoded->data->user->id ?? null;
+        $user    = $user_id ? get_user_by('id', $user_id) : null;
+
+        return $user ?: new WP_Error('user_not_found', 'User not found', array('status' => 401));
+    }
+
+    public function application_row($user)
+    {
+        $decided_by = (int) get_user_meta($user->ID, self::DECIDED_BY_META, true);
+        $decider    = $decided_by ? get_user_by('id', $decided_by) : null;
+
+        return [
+            'source'       => (string) get_user_meta($user->ID, self::SOURCE_META, true) ?: 'signup',
+            /* Set when this is a re-application: the date the earlier one was rejected. */
+            'previously_rejected_at' => (string) get_user_meta($user->ID, self::PREVIOUS_REJECTION_META, true),
+            'note'         => (string) get_user_meta($user->ID, self::NOTE_META, true),
+            'id'           => (int) $user->ID,
+            'name'         => $user->display_name,
+            'email'        => $user->user_email,
+            'phone'        => (string) get_user_meta($user->ID, 'phone', true),
+            'avatar'       => get_avatar_url($user->user_email, ['size' => 64]),
+            'status'       => (string) get_user_meta($user->ID, self::APPLICATION_META, true),
+            'applied_at'   => (string) get_user_meta($user->ID, self::APPLIED_AT_META, true),
+            'decided_at'   => (string) get_user_meta($user->ID, self::DECIDED_AT_META, true),
+            'decided_by'   => $decider ? $decider->display_name : '',
+            'rejection_message' => (string) get_user_meta($user->ID, self::REJECTION_MESSAGE_META, true),
+            'is_affiliate' => in_array('affiliate', (array) $user->roles, true),
+        ];
+    }
+
+    /**
+     * Managers only. Body: status (pending | approved | rejected | all,
+     * default pending), keyword, paged, per_page, order.
+     */
+    public function get_affiliate_applications($request)
+    {
+        $auth = $this->auth_manager($request);
+        if (is_wp_error($auth)) return $auth;
+
+        $body     = $this->body($request);
+        $status   = isset($body['status']) ? sanitize_key($body['status']) : 'pending';
+        $paged    = max(1, absint($body['paged'] ?? 1));
+        $per_page = min(100, max(1, absint($body['per_page'] ?? 20)));
+        $keyword  = isset($body['keyword']) ? sanitize_text_field($body['keyword']) : '';
+
+        $meta = in_array($status, self::APPLICATION_STATUSES, true)
+            ? ['key' => self::APPLICATION_META, 'value' => $status]
+            : ['key' => self::APPLICATION_META, 'value' => self::APPLICATION_STATUSES, 'compare' => 'IN'];
+
+        $args = [
+            'meta_query'  => [$meta],
+            'meta_key'    => self::APPLIED_AT_META,
+            'orderby'     => 'meta_value',
+            'order'       => (isset($body['order']) && strtoupper($body['order']) === 'ASC') ? 'ASC' : 'DESC',
+            'number'      => $per_page,
+            'paged'       => $paged,
+            'count_total' => true,
+        ];
+        if ($keyword !== '') {
+            $args['search']         = '*' . $keyword . '*';
+            $args['search_columns'] = ['user_login', 'user_email', 'display_name'];
+        }
+
+        $query = new \WP_User_Query($args);
+        $total = (int) $query->get_total();
+
+        $pending = (int) (new \WP_User_Query([
+            'meta_query'  => [['key' => self::APPLICATION_META, 'value' => 'pending']],
+            'number'      => 1,
+            'fields'      => 'ID',
+            'count_total' => true,
+        ]))->get_total();
+
+        $this->respond([
+            'status'    => 'success',
+            'posts'     => array_map([$this, 'application_row'], $query->get_results()),
+            'total'     => $total,
+            'max_pages' => max(1, (int) ceil($total / $per_page)),
+            'pending'   => $pending,
+        ]);
+    }
+
+    /**
+     * Managers only. Body: user_id, decision (approve | reject), message
+     * (optional, sent to the applicant with a rejection).
+     *
+     * approve: from pending or rejected; adds the affiliate role (other roles
+     * are kept, so a customer still sees their orders) and creates the
+     * account row. reject: from pending only. The status changes with a
+     * compare-and-set on the meta value, so two managers deciding at once
+     * cannot both win (or send two emails).
+     */
+    public function decide_affiliate_application($request)
+    {
+        $auth = $this->auth_manager($request);
+        if (is_wp_error($auth)) return $auth;
+
+        $body     = $this->body($request);
+        $user_id  = absint($body['user_id'] ?? 0);
+        $decision = isset($body['decision']) ? sanitize_key($body['decision']) : '';
+        $message  = isset($body['message']) ? sanitize_textarea_field($body['message']) : '';
+
+        $user = $user_id ? get_user_by('id', $user_id) : null;
+        if (!$user) {
+            $this->respond(['status' => 'error', 'message' => 'User not found']);
+        }
+        if (!in_array($decision, ['approve', 'reject'], true)) {
+            $this->respond(['status' => 'error', 'message' => 'Unknown decision']);
+        }
+
+        $current = (string) get_user_meta($user_id, self::APPLICATION_META, true);
+        $allowed = $decision === 'approve' ? ['pending', 'rejected'] : ['pending'];
+        if (!in_array($current, $allowed, true)) {
+            $this->respond(['status' => 'error', 'message' => $current === ''
+                ? 'This user has no affiliate application'
+                : 'This application is already ' . $current]);
+        }
+
+        if ($decision === 'approve' && !get_role('affiliate')) {
+            $this->respond(['status' => 'error', 'message' => 'The affiliate role is missing on this site']);
+        }
+
+        $next = $decision === 'approve' ? 'approved' : 'rejected';
+
+        /* With a previous value, update_user_meta only writes while it still matches. */
+        if (!update_user_meta($user_id, self::APPLICATION_META, $next, $current)) {
+            $this->respond(['status' => 'error', 'message' => 'Someone else has just decided this application']);
+        }
+
+        update_user_meta($user_id, self::DECIDED_AT_META, current_time('mysql'));
+        update_user_meta($user_id, self::DECIDED_BY_META, (int) $auth['user']->ID);
+
+        /*
+            The rejection message is kept on the user, so their account notice
+            can show it as well as the email (get_user). Approving clears it.
+        */
+        if ($decision === 'reject' && trim($message) !== '') {
+            update_user_meta($user_id, self::REJECTION_MESSAGE_META, $message);
+        } else {
+            delete_user_meta($user_id, self::REJECTION_MESSAGE_META);
+        }
+
+        if ($decision === 'approve') {
+            if (!in_array('affiliate', (array) $user->roles, true)) {
+                $user->add_role('affiliate');
+            }
+            $this->ensure_account($user_id);
+        }
+
+        do_action('combo_store_affiliate_application_decided', [
+            'user_id'  => $user_id,
+            'decision' => $next,
+            'message'  => $message,
+        ]);
+
+        clean_user_cache($user_id);
+        $this->respond(['status' => 'success', 'application' => $this->application_row(get_user_by('id', $user_id))]);
+    }
+
+    /*
+        Settings > Affiliates application email switches (affiliates.<key>),
+        each on unless saved as false:
+          emailStoreOnApplication - the store hears about each new application
+          emailOnReceived         - the applicant gets a receipt (email_on_received_enabled)
+          emailOnApproved         - the applicant hears they are approved
+          emailOnRejected         - the applicant hears they are not (with the message)
+        The filter combo_store_affiliate_application_email_enabled ($enabled, $key)
+        has the last word.
+    */
+    private function application_email_enabled($key)
+    {
+        $settings = get_option('combo_store_settings', []);
+        $enabled  = !(is_array($settings) && isset($settings['affiliates'][$key]) && $settings['affiliates'][$key] === false);
+
+        return (bool) apply_filters('combo_store_affiliate_application_email_enabled', $enabled, $key);
+    }
+
+    /** combo_store_affiliate_application_submitted: tell the store someone applied. */
+    public function email_application_submitted($args)
+    {
+        if (!$this->application_email_enabled('emailStoreOnApplication')) return;
+
+        $to   = $this->payout_notify_recipients();
+        $user = get_user_by('id', absint($args['user_id'] ?? 0));
+        if (!$to || !$user) return;
+
+        $e   = [$this, 'mail_escape'];
+        $row = [$this, 'mail_row'];
+
+        $site     = wp_specialchars_decode(get_bloginfo('name'), ENT_QUOTES);
+        $name     = $user->display_name ?: $user->user_email;
+        $phone    = (string) get_user_meta($user->ID, 'phone', true);
+        $existing = get_user_meta($user->ID, self::SOURCE_META, true) === 'account';
+        $note     = (string) get_user_meta($user->ID, self::NOTE_META, true);
+        $earlier  = (string) get_user_meta($user->ID, self::PREVIOUS_REJECTION_META, true);
+
+        $html = '<div style="' . self::MAIL_WRAP_STYLE . '">'
+            . '<h2 style="font-size:18px;margin:0 0 4px">New affiliate application</h2>'
+            . '<p style="margin:0 0 16px;color:#4b5563">' . $e($name)
+            . ($existing ? ', an existing customer, has applied from their account to become an affiliate.' : ' has signed up to become an affiliate.') . '</p>'
+            . '<table style="border-collapse:collapse">'
+            . $row('Name', $e($name))
+            /* Phone sign-ups have a placeholder <phone>@mo.lo address; the phone row says it all. */
+            . (preg_match('/@mo\.lo$/i', $user->user_email) ? '' : $row('Email', $e($user->user_email)))
+            . ($phone ? $row('Phone', $e($phone)) : '')
+            . ($existing ? $row('Customer since', $e($user->user_registered)) : '')
+            . ($note !== '' ? $row('About them', nl2br($e($note))) : '')
+            . ($earlier !== '' ? $row('Applied before', 'Rejected on ' . $e($earlier)) : '')
+            . $row('Applied', $e(get_user_meta($user->ID, self::APPLIED_AT_META, true)))
+            . '</table>'
+            . '<p style="margin:16px 0 0;color:#4b5563">Approve or reject it under <strong>Affiliates &rsaquo; Applications</strong>. '
+            . 'Until then they have an ordinary customer account and earn no commission.</p>'
+            . '</div>';
+
+        $mail = [
+            'email_to'      => $to,
+            'reply_to'      => $user->user_email,
+            'reply_to_name' => $name,
+            'subject'       => sprintf('[%s] New affiliate application from %s', $site, $name),
+            'html'          => $html,
+            'attachments'   => [],
+        ];
+
+        if (class_exists('ComboStore\Classes\ComboStoreMails')) {
+            (new ComboStoreMails())->send_email($mail);
+        }
+    }
+
+    /** Settings > Affiliates "Email applicants when an application is received". On unless saved as false. */
+    private function email_on_received_enabled()
+    {
+        $settings = get_option('combo_store_settings', []);
+        $enabled  = !(is_array($settings) && isset($settings['affiliates']['emailOnReceived']) && $settings['affiliates']['emailOnReceived'] === false);
+
+        return (bool) apply_filters('combo_store_affiliate_email_on_received', $enabled);
+    }
+
+    /**
+     * combo_store_affiliate_application_submitted: confirm to the applicant
+     * that their application arrived (from the storefront sign-up or their
+     * account) and what happens next. Fires only for applications that wait
+     * for review - an instant join (approval off) files none.
+     */
+    public function email_application_received($args)
+    {
+        if (!$this->email_on_received_enabled()) return;
+
+        $user = get_user_by('id', absint($args['user_id'] ?? 0));
+        if (!$user || !is_email($user->user_email)) return;
+        /* Phone sign-ups get a placeholder <phone>@mo.lo address that reaches no one. */
+        if (preg_match('/@mo\.lo$/i', $user->user_email)) return;
+        if ((string) get_user_meta($user->ID, self::APPLICATION_META, true) !== 'pending') return;
+
+        $e     = [$this, 'mail_escape'];
+        $row   = [$this, 'mail_row'];
+        $site  = wp_specialchars_decode(get_bloginfo('name'), ENT_QUOTES);
+        $name  = $user->display_name ?: 'there';
+        $store = $this->payout_notify_recipients();
+        $note  = (string) get_user_meta($user->ID, self::NOTE_META, true);
+
+        $html = '<div style="' . self::MAIL_WRAP_STYLE . '">'
+            . '<h2 style="font-size:18px;margin:0 0 4px">We have received your affiliate application</h2>'
+            . '<p style="margin:0 0 16px;color:#4b5563">Hi ' . $e($name) . ', thank you for applying to the ' . $e($site) . ' affiliate program. '
+            . 'We review every application and will email you as soon as we have made a decision.</p>'
+            . '<table style="border-collapse:collapse">'
+            . $row('Applied', $e(mysql2date(get_option('date_format'), get_user_meta($user->ID, self::APPLIED_AT_META, true))))
+            . $row('Account', $e($user->user_email))
+            . ($note !== '' ? $row('What you told us', nl2br($e($note))) : '')
+            . '</table>'
+            . '<p style="margin:16px 0 0;color:#4b5563">Until then your account works as usual for shopping, and you can see the status of your application in your account.'
+            . ($store ? ' Reply to this email if you have any questions.' : '') . '</p>'
+            . '</div>';
+
+        $mail = [
+            'email_to'      => $user->user_email,
+            'reply_to'      => $store[0] ?? '',
+            'reply_to_name' => $store ? $site : '',
+            'subject'       => sprintf('[%s] Your affiliate application has been received', $site),
+            'html'          => $html,
+            'attachments'   => [],
+        ];
+
+        if (class_exists('ComboStore\Classes\ComboStoreMails')) {
+            (new ComboStoreMails())->send_email($mail);
+        }
+    }
+
+    /** combo_store_affiliate_application_decided: tell the applicant. */
+    public function email_application_decided($args)
+    {
+        $user     = get_user_by('id', absint($args['user_id'] ?? 0));
+        $decision = $args['decision'] ?? '';
+        if (!$user || !is_email($user->user_email) || !in_array($decision, ['approved', 'rejected'], true)) return;
+        if (!$this->application_email_enabled($decision === 'approved' ? 'emailOnApproved' : 'emailOnRejected')) return;
+        /* Phone sign-ups get a placeholder <phone>@mo.lo address that reaches no one. */
+        if (preg_match('/@mo\.lo$/i', $user->user_email)) return;
+
+        $e     = [$this, 'mail_escape'];
+        $site  = wp_specialchars_decode(get_bloginfo('name'), ENT_QUOTES);
+        $name  = $user->display_name ?: 'there';
+        $store = $this->payout_notify_recipients();
+        $note  = trim((string) ($args['message'] ?? ''));
+
+        if ($decision === 'approved') {
+            $title = 'Your affiliate application is approved';
+            $body  = '<p style="margin:0 0 16px;color:#4b5563">Hi ' . $e($name) . ', welcome to the ' . $e($site) . ' affiliate program.</p>'
+                . '<p style="margin:0;color:#4b5563">Sign in to your account and open <strong>Affiliates Dashboard</strong> to find your affiliate link '
+                . 'and follow your clicks, sales and commission.</p>';
+        } else {
+            $title = 'About your affiliate application';
+            $body  = '<p style="margin:0 0 16px;color:#4b5563">Hi ' . $e($name) . ', thank you for applying to the ' . $e($site) . ' affiliate program. '
+                . 'We are not able to approve your application at this time.</p>'
+                . ($note !== '' ? '<p style="margin:0 0 16px;padding:12px;background:#f9fafb;border-radius:8px;color:#111827">' . nl2br($e($note)) . '</p>' : '')
+                . '<p style="margin:0;color:#4b5563">Your customer account is not affected. '
+                . (($again = self::reapply_from($user->ID)) !== ''
+                    ? 'You are welcome to apply again from your account from ' . $e(mysql2date(get_option('date_format'), $again)) . '.'
+                    : 'You are welcome to apply again from your account.')
+                . '</p>';
+        }
+
+        $mail = [
+            'email_to'      => $user->user_email,
+            'reply_to'      => $store[0] ?? '',
+            'reply_to_name' => $store ? $site : '',
+            'subject'       => sprintf('[%s] %s', $site, $title),
+            'html'          => '<div style="' . self::MAIL_WRAP_STYLE . '"><h2 style="font-size:18px;margin:0 0 4px">' . $e($title) . '</h2>' . $body . '</div>',
+            'attachments'   => [],
+        ];
+
+        if (class_exists('ComboStore\Classes\ComboStoreMails')) {
+            (new ComboStoreMails())->send_email($mail);
+        }
     }
 }
