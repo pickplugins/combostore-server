@@ -3,7 +3,7 @@
 Plugin Name: Combo Store - Server
 Plugin URI: http://pickplugins.com/items/woocommerce-product-slider-for-wordpress/
 Description: combo-store
-Version: 1.0.8
+Version: 1.0.9
 Author: PickPlugins
 Text Domain: combostore-server
 Author URI: http://pickplugins.com
@@ -18,7 +18,7 @@ define('combo_store_plugin_url', plugins_url('/', __FILE__));
 define('combo_store_plugin_dir', plugin_dir_path(__FILE__));
 define('combo_store_plugin_file', __FILE__);
 define('combo_store_plugin_name', 'Combo Store');
-define('combo_store_plugin_version', '1.0.8');
+define('combo_store_plugin_version', '1.0.9');
 // define('JWT_AUTH_SECRET_KEY', '');
 
 if (file_exists(__DIR__ . '/vendor/autoload.php')) {
@@ -78,6 +78,11 @@ if (class_exists('ComboStore\Classes\ComboStoreRiderApplications')) {
 /* Users overview: sign-ups, activity, buyers, roles, applications (combo-store/v2/get_users_stats; administrators). */
 if (class_exists('ComboStore\Classes\ComboStoreUsersOverview')) {
     new ComboStore\Classes\ComboStoreUsersOverview();
+}
+
+/* Blog overview: posts, pipeline, comments, categories, authors, content gaps (combo-store/v2/get_blog_stats; administrators). */
+if (class_exists('ComboStore\Classes\ComboStoreBlogOverview')) {
+    new ComboStore\Classes\ComboStoreBlogOverview();
 }
 
 /* Accounting overview: purchases, expenses and income (combo-store/v2/get_accounting_stats). */

@@ -84,13 +84,19 @@ class ComboStoreOrders
         if (!empty($context['customer_ip']) && is_array($context['customer_ip'])) {
             $meta['customer_ip'] = $context['customer_ip'];
         }
+        /* The site the shopper came from (storefront lib/orderReferrer.js): browser-supplied, so cleaned. */
+        if (array_key_exists('referrer', $meta)) {
+            $referrer = $this->sanitize_order_referrer($meta['referrer']);
+            if ($referrer) $meta['referrer'] = $referrer;
+            else unset($meta['referrer']);
+        }
         /* The column held the raw array before (saved as "Array"); JSON now, NULL when empty. */
         $meta = $meta ? wp_json_encode($meta) : null;
         $scheduled_at = isset($params['scheduled_at']) ? sanitize_text_field($params['scheduled_at']) : null;
 
 
 
-        // get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s')
+        /* Times are stored in the site's timezone: current_time('mysql'). Wrapping it in get_date_from_gmt() shifted it a second time (+6h on Asia/Dhaka). */
 
 
         if (empty($user_id)) {
@@ -160,8 +166,8 @@ class ComboStoreOrders
             'assign_to' => $assign_to ? wp_json_encode($assign_to) : null, // JSON, as update_order saves it
             'meta'    => $meta,
             'scheduled_at'    => $scheduled_at,
-            'created_at'      => get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s'),
-            'updated_at'      => get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s')
+            'created_at'      => current_time('mysql'),
+            'updated_at'      => current_time('mysql')
         );
 
         $format = array(
@@ -936,8 +942,8 @@ class ComboStoreOrders
         $assign_to      = isset($params['assign_to']) ? stripslashes_deep($params['assign_to']) : null;
         $meta      = isset($params['meta']) ? stripslashes_deep($params['meta']) : null;
         $scheduled_at = isset($params['scheduled_at']) ? sanitize_text_field($params['scheduled_at']) : null;
-        $created_at = isset($params['created_at']) ? sanitize_text_field($params['created_at']) : get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s');
-        $completed_at = isset($params['completed_at']) ? sanitize_text_field($params['completed_at']) : get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s');
+        $created_at = isset($params['created_at']) ? sanitize_text_field($params['created_at']) : current_time('mysql');
+        $completed_at = isset($params['completed_at']) ? sanitize_text_field($params['completed_at']) : current_time('mysql');
 
         $lineItems = isset($params['lineItems']) ? stripslashes_deep($params['lineItems']) : null;
         $coupons = isset($params['coupons']) ? stripslashes_deep($params['coupons']) : null;
@@ -978,7 +984,7 @@ class ComboStoreOrders
             'meta' => $meta !== null ? $this->merge_order_meta($order_id, $meta) : null,
             'scheduled_at'      => $scheduled_at,
             'created_at'      => $created_at,
-            'updated_at'      => get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s'),
+            'updated_at'      => current_time('mysql'),
         );
 
         // // ✅ Format mapping
@@ -1040,9 +1046,14 @@ class ComboStoreOrders
             'billing_email'  => '%s',
             'billing_phone'  => '%s',
             'billing_address' => '%s',
+            /* These four were missing, so their format was '' and every save wrote 0 over the order's city and country. */
+            'billing_city'   => '%s',
+            'billing_country' => '%s',
             'shipping_name'  => '%s',
             'shipping_phone' => '%s',
             'shipping_address' => '%s',
+            'shipping_city'  => '%s',
+            'shipping_country' => '%s',
             'assign_to'     => '%s',
             'meta'     => '%s',
             'scheduled_at'     => '%s',
@@ -1062,7 +1073,7 @@ class ComboStoreOrders
             if ($value !== 0 && $value !== null && $value !== '') {
 
                 $filtered_data[$key]   = $value;
-                $filtered_format[]     = isset($format_map[$key]) ? $format_map[$key] : '';
+                $filtered_format[]     = isset($format_map[$key]) ? $format_map[$key] : '%s';
             }
         }
 
@@ -1123,7 +1134,7 @@ class ComboStoreOrders
                        before the items were saved - leaving the order half-updated. */
 
                     $data = array(
-                        'completed_at'      => $completed_at ? $completed_at : get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s')
+                        'completed_at'      => $completed_at ? $completed_at : current_time('mysql')
                     );
 
                     // ✅ Format mapping
@@ -1527,7 +1538,7 @@ class ComboStoreOrders
             'meta'     => $meta !== null ? wp_json_encode($meta) : null,
             'scheduled_at'     => $scheduled_at,
             'created_at'     => $created_at,
-            'updated_at'     => get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s'),
+            'updated_at'     => current_time('mysql'),
         );
 
         // Format map
@@ -1620,7 +1631,7 @@ class ComboStoreOrders
                         $this->reduce_stock_for_completed_order($order_id);
 
                         $data = array(
-                            'completed_at'      => $completed_at ? $completed_at : get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s')
+                            'completed_at'      => $completed_at ? $completed_at : current_time('mysql')
                         );
 
                         // ✅ Format mapping
@@ -1688,6 +1699,52 @@ class ComboStoreOrders
     }
 
     /**
+     * meta.referrer from the storefront, cleaned: { url, host, landing_url,
+     * utm: { source, medium, campaign, term, content }, recorded_at }.
+     * Only http(s) URLs, capped lengths; null when nothing usable is left.
+     */
+    function sanitize_order_referrer($value)
+    {
+        if (is_object($value)) $value = (array) $value;
+        if (!is_array($value)) return null;
+
+        $url_field = function ($v) {
+            $v = is_string($v) ? substr(trim($v), 0, 500) : '';
+            return preg_match('#^https?://#i', $v) ? esc_url_raw($v, ['http', 'https']) : '';
+        };
+        $text = function ($v, $max) {
+            return (is_string($v) || is_numeric($v)) ? substr(sanitize_text_field((string) $v), 0, $max) : '';
+        };
+
+        $url = $url_field($value['url'] ?? '');
+        $host = $url ? (string) wp_parse_url($url, PHP_URL_HOST) : $text($value['host'] ?? '', 200);
+        $host = strtolower(preg_replace('/^www\./i', '', $host));
+        if ($host !== '' && !preg_match('/^[a-z0-9.-]+$/', $host)) $host = '';
+
+        $utm = [];
+        $sent_utm = is_object($value['utm'] ?? null) ? (array) $value['utm'] : ($value['utm'] ?? []);
+        if (is_array($sent_utm)) {
+            foreach (['source', 'medium', 'campaign', 'term', 'content'] as $key) {
+                $v = $text($sent_utm[$key] ?? '', 150);
+                if ($v !== '') $utm[$key] = $v;
+            }
+        }
+
+        if ($host === '' && empty($utm)) return null;
+
+        $recorded = $text($value['recorded_at'] ?? '', 40);
+        $referrer = [
+            'url'         => $url,
+            'host'        => $host,
+            'landing_url' => $url_field($value['landing_url'] ?? ''),
+            'recorded_at' => strtotime($recorded) ? $recorded : current_time('mysql'),
+        ];
+        if ($utm) $referrer['utm'] = $utm;
+
+        return $referrer;
+    }
+
+    /**
      * The meta to save for an edit of an order: what was sent, with the
      * stored customer_ip kept. customer_ip is the server's record of who
      * placed the order, so a sent one is ignored.
@@ -1696,11 +1753,15 @@ class ComboStoreOrders
     {
         global $wpdb;
         $new = $this->order_meta_array($meta);
-        unset($new['customer_ip']);
+        unset($new['customer_ip'], $new['referrer']);
 
         $stored = $this->order_meta_array($wpdb->get_var($wpdb->prepare("SELECT meta FROM {$wpdb->prefix}cstore_orders WHERE id = %d", absint($order_id))));
         if (!empty($stored['customer_ip'])) {
             $new['customer_ip'] = $stored['customer_ip'];
+        }
+        /* Where the shopper came from is a record of the visit, not something an edit changes. */
+        if (!empty($stored['referrer'])) {
+            $new['referrer'] = $stored['referrer'];
         }
 
         return wp_json_encode($new ? $new : (object) []);
@@ -1787,7 +1848,8 @@ class ComboStoreOrders
                variation, its parent). Older carts sent only `id`. */
             $product_id    = !empty($cartItem['product_id']) ? intval($cartItem['product_id']) : (isset($cartItem['id']) ? intval($cartItem['id']) : 0);
             $variation_id    = isset($cartItem['variation_id']) ? intval($cartItem['variation_id']) : 0;
-            $product_name  = isset($cartItem['title']) ? sanitize_text_field($cartItem['title']) : '';
+            /* The storefront cart sends `title`; the dashboard order forms send `product_name`. */
+            $product_name  = isset($cartItem['title']) ? sanitize_text_field($cartItem['title']) : (isset($cartItem['product_name']) ? sanitize_text_field($cartItem['product_name']) : '');
             $sku           = isset($cartItem['sku']) ? sanitize_text_field($cartItem['sku']) : '';
             $quantity      = isset($cartItem['quantity']) ? intval($cartItem['quantity']) : 1;
             $price         = isset($cartItem['price']) ? floatval($cartItem['price']) : 0.00;
@@ -2034,8 +2096,8 @@ class ComboStoreOrders
             // Optional: reset status or timestamps
             $original_order['status'] = 'pending';
             $original_order['payment_status'] = 'pending';
-            $original_order['created_at'] = get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s');
-            $original_order['updated_at'] = get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s');
+            $original_order['created_at'] = current_time('mysql');
+            $original_order['updated_at'] = current_time('mysql');
             $original_order['completed_at'] = null;
 
             // 3️⃣ Insert duplicated row

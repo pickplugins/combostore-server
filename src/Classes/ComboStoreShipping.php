@@ -47,8 +47,8 @@ class ComboStoreShipping
             'countries' => $countries,
             'settings' => $settings,
             'priority' => $priority,
-            'created_at'      => get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s'),
-            'updated_at'      => get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s')
+            'created_at'      => current_time('mysql'),
+            'updated_at'      => current_time('mysql')
         );
 
         $format = array(
@@ -105,8 +105,8 @@ class ComboStoreShipping
             'zone_id'         => $zone_id,
             'type'          => $type,
             'value'        => $value,
-            'created_at'      => get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s'),
-            'updated_at'      => get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s')
+            'created_at'      => current_time('mysql'),
+            'updated_at'      => current_time('mysql')
         );
 
         $format = array(
@@ -175,8 +175,8 @@ class ComboStoreShipping
             'settings'        => $settings,
             'priority'        => $priority,
             'status'        => $status,
-            'created_at'      => get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s'),
-            'updated_at'      => get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s')
+            'created_at'      => current_time('mysql'),
+            'updated_at'      => current_time('mysql')
         );
 
         $format = array(
@@ -729,7 +729,7 @@ class ComboStoreShipping
             'countries' => $countries,
             'settings' => $settings,
             'priority' => $priority,
-            'updated_at'      => get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s'),
+            'updated_at'      => current_time('mysql'),
         );
 
         // ✅ Format mapping
@@ -796,8 +796,7 @@ class ComboStoreShipping
             'settings'        => $settings,
             'priority'        => $priority,
             'status'        => $status,
-            'created_at'      => get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s'),
-            'updated_at'      => get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s')
+            'updated_at'      => current_time('mysql')
         );
 
         $format = array(
@@ -810,7 +809,6 @@ class ComboStoreShipping
             '%s',   // settings
             '%d',   // priority
             '%s',   // status
-            '%s',   // created_at
             '%s'    // updated_at
         );
 

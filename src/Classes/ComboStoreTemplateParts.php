@@ -59,7 +59,7 @@ class ComboStoreTemplateParts
             'thumbnail'    => $thumbnail,
             'style'    => $style,
             'meta'    => $meta,
-            'datetime'      => get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s'),
+            'datetime'      => current_time('mysql'),
         );
 
         $format = array(
@@ -182,7 +182,7 @@ class ComboStoreTemplateParts
             'content'  => wp_json_encode($content),
             'style'  => $style,
             'meta'  => $meta,
-            'datetime'      => get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s'),
+            'datetime'      => current_time('mysql'),
         );
 
         $format = array(

@@ -44,7 +44,7 @@ class ComboStoreTemplates
             'title'    => $title,
             'type'  => $type,
             'content'  => $content,
-            'datetime'      => get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s'),
+            'datetime'      => current_time('mysql'),
         );
 
         $format = array(

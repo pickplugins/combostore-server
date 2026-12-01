@@ -134,6 +134,46 @@ class ComboStoreRest
                 'permission_callback' => '__return_true',
             )
         );
+        /* Dashboard "Today's Orders": the day's orders, totals and statuses. */
+        register_rest_route(
+            'combo-store/v2',
+            '/get_today_orders',
+            array(
+                'methods'  => 'POST',
+                'callback' => array($this, 'get_today_orders'),
+                'permission_callback' => '__return_true',
+            )
+        );
+        /* Dashboard "Top Products by City": products sold to one billing city. */
+        register_rest_route(
+            'combo-store/v2',
+            '/get_top_products_by_city',
+            array(
+                'methods'  => 'POST',
+                'callback' => array($this, 'get_top_products_by_city'),
+                'permission_callback' => '__return_true',
+            )
+        );
+        /* Dashboard "Top Locations": orders by billing country / city. */
+        register_rest_route(
+            'combo-store/v2',
+            '/get_top_locations',
+            array(
+                'methods'  => 'POST',
+                'callback' => array($this, 'get_top_locations'),
+                'permission_callback' => '__return_true',
+            )
+        );
+        /* Dashboard "Top Referrers": orders by meta.referrer (source / medium / campaign / website). */
+        register_rest_route(
+            'combo-store/v2',
+            '/get_top_referrers',
+            array(
+                'methods'  => 'POST',
+                'callback' => array($this, 'get_top_referrers'),
+                'permission_callback' => '__return_true',
+            )
+        );
         register_rest_route(
             'combo-store/v2',
             '/get_top_customers',
@@ -2972,120 +3012,72 @@ class ComboStoreRest
      */
     public function bulk_submit_blog($request)
     {
+        /*
+            Creates one draft blog post per title line, in the given blog
+            categories ("category") and tags ("post_tag"). It used to have no
+            sign-in check at all, so anyone could create posts; the dashboard's
+            Blogs group is administrators' only, and so is this.
+        */
+        $user = $this->get_ticket_user($request);
+        if (is_wp_error($user)) {
+            return $user;
+        }
+        if (!in_array('administrator', (array) $user->roles, true)) {
+            return new WP_Error('forbidden', 'Only administrators can bulk submit blog posts', array('status' => 403));
+        }
 
-        // $token = $request->get_header('Authorization');
+        /*
+            Term ids for a taxonomy: accepts ids or {term_id} objects (pasted
+            JSON may have either), keeps only terms of that taxonomy. Ids are
+            cast to int - wp_set_post_terms() takes a string as a tag *name*,
+            so "11" used to create a tag called "11".
+        */
+        $term_ids = function ($value, $taxonomy) {
+            $ids = [];
+            foreach ((array) $value as $item) {
+                $id = is_array($item) ? ($item['term_id'] ?? 0) : (is_object($item) ? ($item->term_id ?? 0) : $item);
+                $id = absint($id);
+                if ($id && term_exists($id, $taxonomy)) $ids[] = $id;
+            }
+            return array_values(array_unique($ids));
+        };
 
+        $categories = $term_ids($request->get_param('categories') ?: [], 'category');
+        $tags       = $term_ids($request->get_param('tags') ?: [], 'post_tag');
 
-
-        // if (!$token) {
-        //     return new WP_Error('missing_token', 'Authorization token is required', array('status' => 401));
-        // }
-
-        // // Remove "Bearer " prefix if present
-        // $token = str_replace('Bearer ', '', $token);
-
-
-        // // Decode the token
-        // try {
-        //     $decoded_token = JWT::decode($token, new Key(JWT_AUTH_SECRET_KEY, 'HS256'));
-        // } catch (Exception $e) {
-        //     return new WP_Error('invalid_token', 'Invalid or expired token', array('status' => 401));
-        // }
-
-
-        // // Get user by ID
-        // // $user = get_user_by('id', $decoded_token->sub);
-
-
-
-        // $user_id = $decoded_token->sub ?? $decoded_token->user_id ?? $decoded_token->data->user->id ?? null;
-
-        // if (!$user_id) {
-        //     return new WP_Error('invalid_token', 'User ID not found in token', array('status' => 401));
-        // }
-        // $body = $request->get_body();
-
-        // // $body_arr = json_decode($body);
-        // $body_arr = json_decode($body, true);
-
-
-
-        // $post_id     = isset($request['id']) ? sanitize_text_field($request['id']) : 0;
-
-        $post_content = $request->get_param('post_content');
-        $categories = $request->get_param('categories');
-
-
-        //$categories = array_column($categories, 'term_id');
-
-
-
-        $tags = $request->get_param('tags');
-        $tags = $tags ? $tags : [];
-        $tags = array_column($tags, 'term_id');
-
-
-
-
-
-
-        $focusedIn = $request->get_param('focusedIn');
-        $output = $request->get_param('output');
         $response = [];
 
-        $post_content = preg_replace('/^\h*\v+/m', '', $post_content);
+        /* One title per line (LF or CRLF); blank lines dropped, each title trimmed. */
+        $titles = array_values(array_filter(array_map(function ($line) {
+            return sanitize_text_field($line);
+        }, preg_split('/\R/u', (string) $request->get_param('post_content')))));
 
-
-        $lines = explode("\n", $post_content);
-
-        if (empty($post_content)) {
+        if (!$titles) {
             $response['errors']['prompt_missing'] = __("Prompt titles Missing", 'combostore-server');
             die(wp_json_encode($response));
         }
 
+        foreach ($titles as $title) {
+            $post_id = wp_insert_post([
+                'post_title'   => $title,
+                'post_content' => '',
+                'post_type'    => 'post',
+                'post_status'  => 'draft',
+                'post_excerpt' => '',
+                'post_author'  => $user->ID,
+            ], true);
 
-        foreach ($lines as $line) {
-
-
-            $postData = [
-                "post_title" => $line,
-                "post_content" => '',
-                'post_type'      => 'post',
-                'post_status'      => 'draft',
-                "post_excerpt" => "",
-            ];
-            // wp_update_post($postData);
-            $post_id = wp_insert_post($postData);
-
-            // update_post_meta($post_id, 'focusedIn', $focusedIn);
-            // update_post_meta($post_id, 'output', $output);
-
-            wp_set_post_terms($post_id, $categories, 'category');
-            wp_set_post_terms($post_id, $tags, 'post_tag');
-
-            if ($post_id) {
-                $response['success'][$post_id] = true;
-            }
-            if (!$post_id) {
-                $response['error'][$post_id] = false;
+            if (is_wp_error($post_id) || !$post_id) {
+                $response['errors']['insert_failed'] = is_wp_error($post_id) ? $post_id->get_error_message() : 'Could not create a post.';
                 die(wp_json_encode($response));
             }
+
+            /* Only when picked: an empty list would leave the default category anyway. */
+            if ($categories) wp_set_post_terms($post_id, $categories, 'category');
+            if ($tags) wp_set_post_terms($post_id, $tags, 'post_tag');
+
+            $response['success'][$post_id] = true;
         }
-
-
-
-
-        // Convert to array using newline as delimiter
-
-
-        //return;
-
-        // $tagNames = [];
-        // foreach ($tags as $tag) {
-        //     $tagNames[] = $tag;
-        // }
-
-
 
         die(wp_json_encode($response));
     }
@@ -8991,6 +8983,114 @@ class ComboStoreRest
      * @since 1.0.0
      * @param WP_REST_Request $request Post data.
      */
+    /**
+     * Top referrers for the dashboard. Body: start_date, end_date (yyyy-mm-dd),
+     * group (source | medium | campaign | host), paged, per_page. Capability
+     * gating (any Stats view cap, staff only) is ComboStoreRolePermissions'.
+     */
+    /**
+     * Top locations for the dashboard. Body: start_date, end_date (yyyy-mm-dd),
+     * group (country | city), paged, per_page. Gated like get_top_referrers.
+     */
+    /**
+     * Top products for one city, for the dashboard. Body: start_date, end_date,
+     * country, city (codes as stored; empty = the busiest city), paged,
+     * per_page. Gated like get_top_locations.
+     */
+    /**
+     * Today's orders for the dashboard. Body: date (yyyy-mm-dd, the viewer's
+     * today), time (HH:MM:SS, the viewer's clock - yesterday is compared up to
+     * it), paged, per_page. Order view capability, staff only
+     * (ComboStoreRolePermissions).
+     */
+    public function get_today_orders($request)
+    {
+        $token = $request->get_header('Authorization');
+        if (!$token) {
+            return new WP_Error('missing_token', 'Authorization token is required', array('status' => 401));
+        }
+        try {
+            $decoded_token = JWT::decode(str_replace('Bearer ', '', $token), new Key(JWT_AUTH_SECRET_KEY, 'HS256'));
+        } catch (Exception $e) {
+            return new WP_Error('invalid_token', 'Invalid or expired token', array('status' => 401));
+        }
+        $user_id = $decoded_token->sub ?? $decoded_token->user_id ?? $decoded_token->data->user->id ?? null;
+        if (!$user_id) {
+            return new WP_Error('invalid_token', 'User ID not found in token', array('status' => 401));
+        }
+
+        $body = json_decode($request->get_body(), true);
+        if (!is_array($body)) $body = [];
+
+        die(wp_json_encode((new ComboStoreStats())->get_today_orders($body)));
+    }
+
+    public function get_top_products_by_city($request)
+    {
+        $token = $request->get_header('Authorization');
+        if (!$token) {
+            return new WP_Error('missing_token', 'Authorization token is required', array('status' => 401));
+        }
+        try {
+            $decoded_token = JWT::decode(str_replace('Bearer ', '', $token), new Key(JWT_AUTH_SECRET_KEY, 'HS256'));
+        } catch (Exception $e) {
+            return new WP_Error('invalid_token', 'Invalid or expired token', array('status' => 401));
+        }
+        $user_id = $decoded_token->sub ?? $decoded_token->user_id ?? $decoded_token->data->user->id ?? null;
+        if (!$user_id) {
+            return new WP_Error('invalid_token', 'User ID not found in token', array('status' => 401));
+        }
+
+        $body = json_decode($request->get_body(), true);
+        if (!is_array($body)) $body = [];
+
+        die(wp_json_encode((new ComboStoreStats())->get_top_products_by_city($body)));
+    }
+
+    public function get_top_locations($request)
+    {
+        $token = $request->get_header('Authorization');
+        if (!$token) {
+            return new WP_Error('missing_token', 'Authorization token is required', array('status' => 401));
+        }
+        try {
+            $decoded_token = JWT::decode(str_replace('Bearer ', '', $token), new Key(JWT_AUTH_SECRET_KEY, 'HS256'));
+        } catch (Exception $e) {
+            return new WP_Error('invalid_token', 'Invalid or expired token', array('status' => 401));
+        }
+        $user_id = $decoded_token->sub ?? $decoded_token->user_id ?? $decoded_token->data->user->id ?? null;
+        if (!$user_id) {
+            return new WP_Error('invalid_token', 'User ID not found in token', array('status' => 401));
+        }
+
+        $body = json_decode($request->get_body(), true);
+        if (!is_array($body)) $body = [];
+
+        die(wp_json_encode((new ComboStoreStats())->get_top_locations($body)));
+    }
+
+    public function get_top_referrers($request)
+    {
+        $token = $request->get_header('Authorization');
+        if (!$token) {
+            return new WP_Error('missing_token', 'Authorization token is required', array('status' => 401));
+        }
+        try {
+            $decoded_token = JWT::decode(str_replace('Bearer ', '', $token), new Key(JWT_AUTH_SECRET_KEY, 'HS256'));
+        } catch (Exception $e) {
+            return new WP_Error('invalid_token', 'Invalid or expired token', array('status' => 401));
+        }
+        $user_id = $decoded_token->sub ?? $decoded_token->user_id ?? $decoded_token->data->user->id ?? null;
+        if (!$user_id) {
+            return new WP_Error('invalid_token', 'User ID not found in token', array('status' => 401));
+        }
+
+        $body = json_decode($request->get_body(), true);
+        if (!is_array($body)) $body = [];
+
+        die(wp_json_encode((new ComboStoreStats())->get_top_referrers($body)));
+    }
+
     public function get_top_object_from_orders($request)
     {
 
@@ -11385,6 +11485,12 @@ class ComboStoreRest
             return new WP_Error('forbidden', 'You are not allowed to manage categories, tags, brands, badges or attributes', array('status' => 403));
         }
 
+        /* Blog categories / tags belong to the dashboard's Blogs group, which is administrators' only. */
+        $taxonomy = (string) ($request['taxonomy'] ?? '');
+        if (in_array($taxonomy, ['category', 'post_tag'], true) && !in_array('administrator', (array) $user->roles, true)) {
+            return new WP_Error('forbidden', 'Only administrators can manage blog categories and tags', array('status' => 403));
+        }
+
         return $user;
     }
 
@@ -12686,6 +12792,169 @@ class ComboStoreRest
     }
 
     /**
+     * The options of every storefront cart and checkout block, each as
+     * ['type' => 'cart'|'checkout', 'options' => [...]]. Checkout settings
+     * ("Make Country & City required?", "Enable Shipping Methods?") live in
+     * the page builder, so the order routes read them from where the
+     * storefront renders them - the active site template's parts (the cart
+     * sits in the header) and published pages - never from the order body,
+     * which anyone can write. Read once per request.
+     */
+    private function checkout_block_options()
+    {
+        static $found = null;
+        if ($found !== null) {
+            return $found;
+        }
+
+        global $wpdb;
+
+        $settings = get_option('combo_store_settings', []);
+        $template_id = isset($settings['site_template']['template_id']) ? absint($settings['site_template']['template_id']) : 0;
+        $like_cart = '%' . $wpdb->esc_like('"type":"cart"') . '%';
+        $like_checkout = '%' . $wpdb->esc_like('"type":"checkout"') . '%';
+        $sources = [];
+
+        if ($template_id) {
+            $sources = (array) $wpdb->get_col($wpdb->prepare(
+                "SELECT content FROM {$wpdb->prefix}cstore_template_parts WHERE template_id = %d AND (content LIKE %s OR content LIKE %s)",
+                $template_id,
+                $like_cart,
+                $like_checkout
+            ));
+        }
+
+        $sources = array_merge($sources, (array) $wpdb->get_col($wpdb->prepare(
+            "SELECT post_content FROM {$wpdb->posts} WHERE post_status = 'publish' AND (post_content LIKE %s OR post_content LIKE %s)",
+            $like_cart,
+            $like_checkout
+        )));
+
+        $found = [];
+        $walk = function ($node) use (&$walk, &$found) {
+            if (!is_array($node)) {
+                return;
+            }
+            if (isset($node['type']) && in_array($node['type'], ['cart', 'checkout'], true)) {
+                $found[] = [
+                    'type'    => $node['type'],
+                    'options' => isset($node['options']) && is_array($node['options']) ? $node['options'] : [],
+                ];
+            }
+            foreach ($node as $child) {
+                if (is_array($child)) {
+                    $walk($child);
+                }
+            }
+        };
+
+        foreach ($sources as $content) {
+            $walk(json_decode((string) $content, true));
+        }
+
+        return $found;
+    }
+
+    /**
+     * Whether "Make Country & City required?" is on: a cart or checkout block
+     * with its country / city fields shown and options.countryCityRequired set.
+     */
+    private function checkout_country_city_required()
+    {
+        foreach ($this->checkout_block_options() as $block) {
+            $options = $block['options'];
+            $shown = !array_key_exists('countryCity', $options) || $options['countryCity'] !== false;
+            if ($shown && !empty($options['countryCityRequired'])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether "Enable Shipping Methods?" is on, which makes a shipping method
+     * required. A cart block without the key has it on (CartView's default);
+     * a checkout block only shows the methods when it is set.
+     */
+    private function checkout_shipping_method_required()
+    {
+        foreach ($this->checkout_block_options() as $block) {
+            $options = $block['options'];
+            $on = $block['type'] === 'cart'
+                ? (!array_key_exists('shippingMethods', $options) || !empty($options['shippingMethods']))
+                : !empty($options['shippingMethods']);
+            if ($on) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Why an order's shipping method does not pass "Enable Shipping
+     * Methods?", or '' when it does: it must be one of the methods offered
+     * for the address the checkout prices on (shipping country / city when
+     * given, else billing - as CheckoutView asks find_shipping_methods).
+     * None on offer refuses the order too, as the checkout does.
+     */
+    private function checkout_shipping_method_error($order)
+    {
+        $country = trim((string) ($order['shipping_country'] ?? ''));
+        $city = trim((string) ($order['shipping_city'] ?? ''));
+        if ($country === '') {
+            $country = (string) ($order['billing_country'] ?? '');
+        }
+        if ($city === '') {
+            $city = (string) ($order['billing_city'] ?? '');
+        }
+
+        $found = (new ComboStoreShipping())->find_shipping_methods(['country' => $country, 'city' => $city]);
+        $offered = array_map(function ($method) {
+            return (string) (is_array($method) ? ($method['id'] ?? '') : ($method->id ?? ''));
+        }, isset($found['methods']) && is_array($found['methods']) ? $found['methods'] : []);
+
+        if (empty($offered)) {
+            return 'No shipping method is available for your location.';
+        }
+
+        $chosen = is_scalar($order['shipping_method'] ?? null) ? trim((string) $order['shipping_method']) : '';
+        if ($chosen === '' || !in_array($chosen, $offered, true)) {
+            return 'Please choose a shipping method.';
+        }
+
+        return '';
+    }
+
+    /**
+     * Why an order's billing country / city do not pass "Make Country & City
+     * required?", or '' when they do: a country, and one of its cities when
+     * the storefront offers cities for it (includes/checkout-cities.php,
+     * generated from the storefront's lib/States.js). Mirrors
+     * countryCityError in CheckoutView.jsx.
+     */
+    private function checkout_country_city_error($country, $city)
+    {
+        $country = is_scalar($country) ? strtoupper(trim((string) $country)) : '';
+        $city = is_scalar($city) ? trim((string) $city) : '';
+
+        if ($country === '') {
+            return 'Please choose your country.';
+        }
+
+        static $cities = null;
+        if ($cities === null) {
+            $file = dirname(__DIR__, 2) . '/includes/checkout-cities.php';
+            $cities = file_exists($file) ? (array) require $file : [];
+        }
+
+        if (!empty($cities[$country]) && !in_array($city, $cities[$country], true)) {
+            return 'Please choose your city.';
+        }
+
+        return '';
+    }
+
+    /**
      * A phone number reduced to its last 10 digits, so "+8801711000000",
      * "8801711000000", "01711000000" and "01711-000000" are the same number.
      * Shorter numbers keep every digit. "" when there are none.
@@ -12757,7 +13026,7 @@ class ComboStoreRest
         global $wpdb;
         $table = $wpdb->prefix . 'cstore_orders';
 
-        $now = get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s');
+        $now = current_time('mysql');
         $since = date('Y-m-d H:i:s', strtotime($now) - HOUR_IN_SECONDS);
 
         $rows = $wpdb->get_results($wpdb->prepare(
@@ -12969,6 +13238,41 @@ class ComboStoreRest
                     'status'  => 'failed',
                     'code'    => 'invalid_phone',
                     'message' => $phone_error,
+                )));
+            }
+        }
+
+        /*
+            "Make Country & City required?" (the cart / checkout block's
+            setting, CartOptions.jsx): the storefront blocks the order without
+            them, and so does this open route. Skipped for staff and
+            "incomplete" captures, like the checks above.
+        */
+        if ($order_status !== 'incomplete' && !$is_staff && $this->checkout_country_city_required()) {
+            $location_error = $this->checkout_country_city_error($body_arr['billing_country'] ?? '', $body_arr['billing_city'] ?? '');
+
+            if ($location_error !== '') {
+                die(wp_json_encode(array(
+                    'status'  => 'failed',
+                    'code'    => 'country_city_required',
+                    'message' => $location_error,
+                )));
+            }
+        }
+
+        /*
+            "Enable Shipping Methods?" (the cart / checkout block's setting):
+            the order needs one of the methods offered for its address, as the
+            checkout requires. Skipped for staff and "incomplete" captures.
+        */
+        if ($order_status !== 'incomplete' && !$is_staff && $this->checkout_shipping_method_required()) {
+            $method_error = $this->checkout_shipping_method_error($body_arr);
+
+            if ($method_error !== '') {
+                die(wp_json_encode(array(
+                    'status'  => 'failed',
+                    'code'    => 'shipping_method_required',
+                    'message' => $method_error,
                 )));
             }
         }
@@ -22739,7 +23043,7 @@ class ComboStoreRest
 
         global $wpdb;
         $table = $wpdb->prefix . "cstore_source_links";
-        $datetime = get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s');
+        $datetime = current_time('mysql');
 
         // Prepare batch insert
         $values = [];

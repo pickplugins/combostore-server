@@ -2445,6 +2445,441 @@ class ComboStoreStats
 
         return $time;
     }
+
+    /* Order statuses that do not count as a sale in the dashboard widgets:
+       "incomplete" / "draft" are the checkout's abandoned-cart captures, never placed. */
+    const REFERRER_VOID_STATUSES = ['trash', 'incomplete', 'draft', 'cancelled', 'canceled', 'failed', 'refunded'];
+
+    /* Not orders at all: left out of Today's Orders (abandoned checkouts are counted apart). */
+    const NOT_PLACED_STATUSES = ['trash', 'incomplete', 'draft'];
+
+    /* Referring hosts / utm sources folded into one name ("m.facebook.com", "fb" -> "facebook"). */
+    const REFERRER_ALIASES = [
+        'facebook'   => ['fb', 'facebook', 'facebook.com', 'm.facebook.com', 'l.facebook.com', 'lm.facebook.com', 'mbasic.facebook.com', 'business.facebook.com'],
+        'instagram'  => ['ig', 'instagram', 'instagram.com', 'l.instagram.com'],
+        'messenger'  => ['messenger', 'messenger.com', 'm.me'],
+        'whatsapp'   => ['wa', 'whatsapp', 'wa.me', 'web.whatsapp.com', 'api.whatsapp.com'],
+        'youtube'    => ['yt', 'youtube', 'youtube.com', 'm.youtube.com', 'youtu.be'],
+        'x'          => ['x', 'twitter', 'x.com', 'twitter.com', 't.co'],
+        'tiktok'     => ['tiktok', 'tiktok.com'],
+        'linkedin'   => ['linkedin', 'linkedin.com', 'lnkd.in'],
+        'pinterest'  => ['pinterest', 'pinterest.com', 'pin.it'],
+        'bing'       => ['bing', 'bing.com'],
+        'duckduckgo' => ['duckduckgo', 'duckduckgo.com'],
+        'yahoo'      => ['yahoo', 'yahoo.com', 'search.yahoo.com'],
+    ];
+
+    private function referrer_name($value)
+    {
+        $value = strtolower(trim((string) $value));
+        if ($value === '') return '';
+        foreach (self::REFERRER_ALIASES as $name => $aliases) {
+            if (in_array($value, $aliases, true)) return $name;
+        }
+        /* google, google.com, google.com.bd, news.google.com ... */
+        if ($value === 'google' || preg_match('/(^|\.)google\.[a-z.]+$/', $value)) return 'google';
+        return $value;
+    }
+
+    /**
+     * Orders (not void) created in range, grouped by where they came from:
+     * - source:   utm_source, else the referring site, else "direct"
+     * - medium:   utm_medium (e.g. cpc, email), else "referral" / "direct"
+     * - campaign: utm_campaign (orders without one are left out)
+     * - host:     the referring website as recorded (orders without one are left out)
+     * Orders placed before referrer tracking existed count as direct.
+     */
+    function get_top_referrers($args = [])
+    {
+        global $wpdb;
+        $table = $wpdb->prefix . 'cstore_orders';
+
+        $group = in_array($args['group'] ?? '', ['source', 'medium', 'campaign', 'host'], true) ? $args['group'] : 'source';
+        $per_page = min(max((int) ($args['per_page'] ?? 10), 1), 50);
+        $paged = max((int) ($args['paged'] ?? 1), 1);
+
+        $ymd = function ($v) {
+            $v = substr((string) $v, 0, 10);
+            return preg_match('/^\d{4}-\d{2}-\d{2}$/', $v) ? $v : '';
+        };
+        $start_date = $ymd($args['start_date'] ?? '');
+        $end_date = $ymd($args['end_date'] ?? '');
+
+        $void = "'" . implode("','", array_map('esc_sql', self::REFERRER_VOID_STATUSES)) . "'";
+        $where = "COALESCE(status, '') NOT IN ($void)";
+        if ($start_date) $where .= $wpdb->prepare(" AND created_at >= %s", $start_date . ' 00:00:00');
+        if ($end_date) $where .= $wpdb->prepare(" AND created_at <= %s", $end_date . ' 23:59:59');
+
+        /* Grouped in SQL by the raw values, then folded (aliases, case) here - a short list. */
+        $field = function ($path) {
+            return "NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(meta), meta, '{}'), '$path'))), '')";
+        };
+        $rows = $wpdb->get_results(
+            "SELECT " . $field('$.referrer.host') . " host, " . $field('$.referrer.utm.source') . " source,
+                    " . $field('$.referrer.utm.medium') . " medium, " . $field('$.referrer.utm.campaign') . " campaign,
+                    COUNT(*) orders, SUM(total_amount) revenue
+             FROM $table WHERE $where GROUP BY 1, 2, 3, 4",
+            ARRAY_A
+        ) ?: [];
+
+        $buckets = [];
+        $total_orders = 0;
+        $total_revenue = 0.0;
+        foreach ($rows as $r) {
+            $orders = (int) $r['orders'];
+            $revenue = (float) $r['revenue'];
+            $total_orders += $orders;
+            $total_revenue += $revenue;
+
+            $host = strtolower((string) $r['host']);
+
+            if ($group === 'source') {
+                $key = $this->referrer_name($r['source'] ?? '') ?: ($this->referrer_name($host) ?: 'direct');
+            } elseif ($group === 'medium') {
+                $key = strtolower(trim((string) $r['medium'])) ?: ($host !== '' ? 'referral' : 'direct');
+            } elseif ($group === 'campaign') {
+                $key = trim((string) $r['campaign']);
+            } else {
+                $key = $host;
+            }
+            if ($key === '') continue;
+
+            $id = strtolower($key);
+            if (!isset($buckets[$id])) {
+                $buckets[$id] = [
+                    'label'   => $key,
+                    'orders'  => 0,
+                    'revenue' => 0.0,
+                    /* Not tracked: no utm and no referring site. */
+                    'direct'  => $key === 'direct' && in_array($group, ['source', 'medium'], true),
+                ];
+            }
+            $buckets[$id]['orders'] += $orders;
+            $buckets[$id]['revenue'] += $revenue;
+        }
+
+        $list = array_values($buckets);
+        usort($list, function ($a, $b) {
+            return ($b['orders'] <=> $a['orders']) ?: ($b['revenue'] <=> $a['revenue']);
+        });
+        foreach ($list as &$item) {
+            $item['revenue'] = round($item['revenue'], 2);
+            /* Share of all orders in range. */
+            $item['share'] = $total_orders ? round(100 * $item['orders'] / $total_orders, 1) : 0;
+        }
+        unset($item);
+
+        return [
+            'group'         => $group,
+            'start_date'    => $start_date,
+            'end_date'      => $end_date,
+            'total'         => count($list),
+            'max_pages'     => max(1, (int) ceil(count($list) / $per_page)),
+            'paged'         => $paged,
+            'total_orders'  => $total_orders,
+            'total_revenue' => round($total_revenue, 2),
+            'items'         => array_slice($list, ($paged - 1) * $per_page, $per_page),
+        ];
+    }
+
+    /**
+     * Orders (not void) created in range, grouped by billing country, or by
+     * billing city within its country. The shipping address stands in when the
+     * billing one is empty. Countries are ISO codes ("BD") and cities usually
+     * state codes ("BD-55") from the checkout's lists; the dashboard turns
+     * them into names. "0" and blanks count as unknown.
+     */
+    function get_top_locations($args = [])
+    {
+        global $wpdb;
+        $table = $wpdb->prefix . 'cstore_orders';
+
+        $group = ($args['group'] ?? '') === 'city' ? 'city' : 'country';
+        $per_page = min(max((int) ($args['per_page'] ?? 10), 1), 50);
+        $paged = max((int) ($args['paged'] ?? 1), 1);
+
+        $ymd = function ($v) {
+            $v = substr((string) $v, 0, 10);
+            return preg_match('/^\d{4}-\d{2}-\d{2}$/', $v) ? $v : '';
+        };
+        $start_date = $ymd($args['start_date'] ?? '');
+        $end_date = $ymd($args['end_date'] ?? '');
+
+        $void = "'" . implode("','", array_map('esc_sql', self::REFERRER_VOID_STATUSES)) . "'";
+        $where = "COALESCE(status, '') NOT IN ($void)";
+        if ($start_date) $where .= $wpdb->prepare(" AND created_at >= %s", $start_date . ' 00:00:00');
+        if ($end_date) $where .= $wpdb->prepare(" AND created_at <= %s", $end_date . ' 23:59:59');
+
+        $col = function ($name) {
+            return "COALESCE(NULLIF(NULLIF(TRIM(billing_$name), ''), '0'), NULLIF(NULLIF(TRIM(shipping_$name), ''), '0'), '')";
+        };
+        $rows = $wpdb->get_results(
+            "SELECT " . $col('country') . " country, " . $col('city') . " city, COUNT(*) orders, SUM(total_amount) revenue
+             FROM $table WHERE $where GROUP BY 1, 2",
+            ARRAY_A
+        ) ?: [];
+
+        $buckets = [];
+        $total_orders = 0;
+        $total_revenue = 0.0;
+        foreach ($rows as $r) {
+            $orders = (int) $r['orders'];
+            $revenue = (float) $r['revenue'];
+            $total_orders += $orders;
+            $total_revenue += $revenue;
+
+            $country = strtoupper((string) $r['country']);
+            $city = (string) $r['city'];
+            $id = $group === 'city' ? $country . '|' . strtolower($city) : $country;
+
+            if (!isset($buckets[$id])) {
+                $buckets[$id] = [
+                    'country' => $country,
+                    'city'    => $group === 'city' ? $city : '',
+                    'orders'  => 0,
+                    'revenue' => 0.0,
+                    /* No address on the order. */
+                    'unknown' => $group === 'city' ? $city === '' : $country === '',
+                ];
+            }
+            $buckets[$id]['orders'] += $orders;
+            $buckets[$id]['revenue'] += $revenue;
+        }
+
+        $list = array_values($buckets);
+        /* Known places first, then by orders and revenue. */
+        usort($list, function ($a, $b) {
+            return ($a['unknown'] <=> $b['unknown']) ?: (($b['orders'] <=> $a['orders']) ?: ($b['revenue'] <=> $a['revenue']));
+        });
+        foreach ($list as &$item) {
+            $item['revenue'] = round($item['revenue'], 2);
+            $item['share'] = $total_orders ? round(100 * $item['orders'] / $total_orders, 1) : 0;
+        }
+        unset($item);
+
+        return [
+            'group'         => $group,
+            'start_date'    => $start_date,
+            'end_date'      => $end_date,
+            'total'         => count($list),
+            'max_pages'     => max(1, (int) ceil(count($list) / $per_page)),
+            'paged'         => $paged,
+            'total_orders'  => $total_orders,
+            'total_revenue' => round($total_revenue, 2),
+            'items'         => array_slice($list, ($paged - 1) * $per_page, $per_page),
+        ];
+    }
+
+    /**
+     * Products sold to one city in range - the same orders and address rules as
+     * get_top_locations (not void, created in range, billing city else
+     * shipping city). Answers with:
+     * - cities: every city with orders in range, busiest first (for a picker)
+     * - country / city: the city answered for - the one asked for, or the busiest
+     * - items: its products by units sold (orders, revenue = quantity x price)
+     * Items sold without a product id are grouped by name, as Top Selling does.
+     */
+    function get_top_products_by_city($args = [])
+    {
+        global $wpdb;
+        $orders_table = $wpdb->prefix . 'cstore_orders';
+        $items_table = $wpdb->prefix . 'cstore_order_items';
+
+        $per_page = min(max((int) ($args['per_page'] ?? 10), 1), 50);
+        $paged = max((int) ($args['paged'] ?? 1), 1);
+
+        $ymd = function ($v) {
+            $v = substr((string) $v, 0, 10);
+            return preg_match('/^\d{4}-\d{2}-\d{2}$/', $v) ? $v : '';
+        };
+        $start_date = $ymd($args['start_date'] ?? '');
+        $end_date = $ymd($args['end_date'] ?? '');
+
+        $void = "'" . implode("','", array_map('esc_sql', self::REFERRER_VOID_STATUSES)) . "'";
+        $where = "COALESCE(o.status, '') NOT IN ($void)";
+        if ($start_date) $where .= $wpdb->prepare(" AND o.created_at >= %s", $start_date . ' 00:00:00');
+        if ($end_date) $where .= $wpdb->prepare(" AND o.created_at <= %s", $end_date . ' 23:59:59');
+
+        $col = function ($name) {
+            return "COALESCE(NULLIF(NULLIF(TRIM(o.billing_$name), ''), '0'), NULLIF(NULLIF(TRIM(o.shipping_$name), ''), '0'), '')";
+        };
+        $country_sql = "UPPER(" . $col('country') . ")";
+        $city_sql = $col('city');
+
+        /* Cities with orders in range (orders without a city are left out). */
+        $cities = $wpdb->get_results(
+            "SELECT $country_sql country, $city_sql city, COUNT(*) orders
+             FROM $orders_table o WHERE $where AND $city_sql <> ''
+             GROUP BY 1, 2 ORDER BY orders DESC, city ASC LIMIT 200",
+            ARRAY_A
+        ) ?: [];
+        foreach ($cities as &$c) $c['orders'] = (int) $c['orders'];
+        unset($c);
+
+        $country = strtoupper(sanitize_text_field((string) ($args['country'] ?? '')));
+        $city = sanitize_text_field((string) ($args['city'] ?? ''));
+        $known = false;
+        foreach ($cities as $c) {
+            if ($c['country'] === $country && strtolower($c['city']) === strtolower($city)) { $known = true; $city = $c['city']; break; }
+        }
+        /* An unknown or missing city (e.g. after the range changed) falls back to the busiest. */
+        if (!$known) {
+            $country = $cities[0]['country'] ?? '';
+            $city = $cities[0]['city'] ?? '';
+        }
+
+        $response = [
+            'start_date' => $start_date,
+            'end_date'   => $end_date,
+            'cities'     => $cities,
+            'country'    => $country,
+            'city'       => $city,
+            'paged'      => $paged,
+            'total'      => 0,
+            'max_pages'  => 1,
+            'items'      => [],
+        ];
+        if ($city === '') return $response;
+
+        $where .= $wpdb->prepare(" AND $country_sql = %s AND LOWER($city_sql) = %s", $country, strtolower($city));
+        $group_by = "IF(oi.product_id > 0, CONCAT('id-', oi.product_id), oi.product_name)";
+
+        $total = (int) $wpdb->get_var(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM $items_table oi JOIN $orders_table o ON o.id = oi.order_id
+             WHERE $where GROUP BY $group_by) g"
+        );
+
+        /* $where is already prepared, so the page is added as plain integers (no second prepare). */
+        $items = $wpdb->get_results(
+            "SELECT MAX(oi.product_id) product_id, MAX(oi.product_name) product_name,
+                    SUM(oi.quantity) units, COUNT(DISTINCT oi.order_id) orders, SUM(oi.quantity * oi.price) revenue
+             FROM $items_table oi JOIN $orders_table o ON o.id = oi.order_id
+             WHERE $where GROUP BY $group_by
+             ORDER BY units DESC, revenue DESC, product_id ASC LIMIT " . (int) $per_page . " OFFSET " . (int) (($paged - 1) * $per_page),
+            ARRAY_A
+        ) ?: [];
+
+        foreach ($items as &$item) {
+            $id = absint($item['product_id']);
+            $title = $id ? get_the_title($id) : '';
+            $item['product_id'] = $id;
+            if ($title) $item['product_name'] = html_entity_decode($title);
+            $item['product_exists'] = $id > 0 && get_post_status($id) !== false;
+            $item['product_image'] = $id ? (get_the_post_thumbnail_url($id, 'thumbnail') ?: '') : '';
+            $item['units'] = (int) $item['units'];
+            $item['orders'] = (int) $item['orders'];
+            $item['revenue'] = round((float) $item['revenue'], 2);
+        }
+        unset($item);
+
+        $response['total'] = $total;
+        $response['max_pages'] = max(1, (int) ceil($total / $per_page));
+        $response['items'] = $items;
+        return $response;
+    }
+
+    /**
+     * One day's orders (created_at on that date, as stored - the same clock the
+     * other dashboard ranges use). Trashed orders and abandoned checkouts
+     * (incomplete / draft) are left out - the latter are only counted, as
+     * `abandoned`; cancelled / failed / refunded orders are listed and counted
+     * by status but not in revenue. Yesterday is compared up to the same time of day.
+     */
+    function get_today_orders($args = [])
+    {
+        global $wpdb;
+        $table = $wpdb->prefix . 'cstore_orders';
+        $items_table = $wpdb->prefix . 'cstore_order_items';
+
+        $date = substr((string) ($args['date'] ?? ''), 0, 10);
+        if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) $date = current_time('Y-m-d');
+        $time = substr((string) ($args['time'] ?? ''), 0, 8);
+        if (!preg_match('/^\d{2}:\d{2}:\d{2}$/', $time)) $time = '23:59:59';
+        $yesterday = date('Y-m-d', strtotime($date . ' -1 day'));
+
+        $per_page = min(max((int) ($args['per_page'] ?? 8), 1), 50);
+        $paged = max((int) ($args['paged'] ?? 1), 1);
+
+        $void = "'" . implode("','", array_map('esc_sql', self::REFERRER_VOID_STATUSES)) . "'";
+        $not_placed = "'" . implode("','", array_map('esc_sql', self::NOT_PLACED_STATUSES)) . "'";
+        /* The day's placed orders; $p is a table alias prefix ("o.") or "". */
+        $on_day = function ($p = '', $d = null) use ($wpdb, $date, $not_placed) {
+            $d = $d ?: $date;
+            return $wpdb->prepare("{$p}created_at >= %s AND {$p}created_at <= %s AND COALESCE({$p}status, '') NOT IN ($not_placed)", "$d 00:00:00", "$d 23:59:59");
+        };
+        $day = $on_day();
+
+        /* Abandoned checkouts started today (shown apart, linking to Incomplete). */
+        $abandoned = (int) $wpdb->get_var($wpdb->prepare(
+            "SELECT COUNT(*) FROM $table WHERE created_at >= %s AND created_at <= %s AND status IN ('incomplete', 'draft')",
+            "$date 00:00:00", "$date 23:59:59"
+        ));
+
+        $sum = $wpdb->get_row(
+            "SELECT COUNT(*) orders,
+                    SUM(COALESCE(status, '') NOT IN ($void)) valid,
+                    SUM(IF(COALESCE(status, '') NOT IN ($void), total_amount, 0)) revenue,
+                    SUM(COALESCE(status, '') NOT IN ($void) AND payment_status = 'paid') paid,
+                    SUM(IF(COALESCE(status, '') NOT IN ($void) AND payment_status = 'paid', total_amount, 0)) paid_amount
+             FROM $table WHERE $day",
+            ARRAY_A
+        );
+        $valid = (int) ($sum['valid'] ?? 0);
+        $revenue = (float) ($sum['revenue'] ?? 0);
+
+        $y = $wpdb->get_row($wpdb->prepare(
+            "SELECT COUNT(*) orders, SUM(IF(COALESCE(status, '') NOT IN ($void), total_amount, 0)) revenue
+             FROM $table WHERE created_at >= %s AND created_at <= %s AND COALESCE(status, '') NOT IN ($not_placed)",
+            "$yesterday 00:00:00", "$yesterday $time"
+        ), ARRAY_A);
+
+        $by_status = [];
+        foreach ($wpdb->get_results("SELECT COALESCE(NULLIF(status, ''), 'pending') s, COUNT(*) n FROM $table WHERE $day GROUP BY 1 ORDER BY n DESC", ARRAY_A) ?: [] as $r) {
+            $by_status[] = ['status' => $r['s'], 'orders' => (int) $r['n']];
+        }
+
+        /* Busiest hour so far ("14" = 14:00-14:59). */
+        $peak = $wpdb->get_row("SELECT HOUR(created_at) h, COUNT(*) n FROM $table WHERE $day GROUP BY 1 ORDER BY n DESC, h DESC LIMIT 1", ARRAY_A);
+
+        $total = (int) ($sum['orders'] ?? 0);
+        $orders = $wpdb->get_results(
+            "SELECT o.id, o.billing_name, o.billing_city, o.billing_country, o.total_amount, o.status, o.payment_status,
+                    o.payment_method, o.created_at,
+                    (SELECT COALESCE(SUM(oi.quantity), 0) FROM $items_table oi WHERE oi.order_id = o.id) units
+             FROM $table o WHERE " . $on_day('o.') . "
+             ORDER BY o.created_at DESC, o.id DESC
+             LIMIT " . (int) $per_page . " OFFSET " . (int) (($paged - 1) * $per_page),
+            ARRAY_A
+        ) ?: [];
+        foreach ($orders as &$o) {
+            $o['id'] = (int) $o['id'];
+            $o['total_amount'] = round((float) $o['total_amount'], 2);
+            $o['units'] = (int) $o['units'];
+            $o['void'] = in_array((string) $o['status'], self::REFERRER_VOID_STATUSES, true);
+        }
+        unset($o);
+
+        return [
+            'date'        => $date,
+            'orders'      => $total,
+            'valid'       => $valid,
+            'revenue'     => round($revenue, 2),
+            'average'     => $valid ? round($revenue / $valid, 2) : 0,
+            'paid'        => (int) ($sum['paid'] ?? 0),
+            'paid_amount' => round((float) ($sum['paid_amount'] ?? 0), 2),
+            'yesterday'   => [
+                'until'   => $time,
+                'orders'  => (int) ($y['orders'] ?? 0),
+                'revenue' => round((float) ($y['revenue'] ?? 0), 2),
+            ],
+            'by_status'   => $by_status,
+            'abandoned'   => $abandoned,
+            'peak_hour'   => $peak ? ['hour' => (int) $peak['h'], 'orders' => (int) $peak['n']] : null,
+            'paged'       => $paged,
+            'max_pages'   => max(1, (int) ceil($total / $per_page)),
+            'items'       => $orders,
+        ];
+    }
 }
 
 

@@ -47,7 +47,7 @@ class ComboStorePurchases
 
         $note           = isset($params['note']) ? sanitize_textarea_field($params['note']) : '';
      $lineItems = isset($params['lineItems']) ? stripslashes_deep($params['lineItems']) : [];
-        $created_at     = get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s');
+        $created_at     = current_time('mysql');
 
 
 
@@ -488,7 +488,7 @@ class ComboStorePurchases
 
         $note           = isset($params['note']) ? sanitize_textarea_field($params['note']) : '';
         $lineItems = isset($params['lineItems']) ? stripslashes_deep($params['lineItems']) : [];
-        $created_at = isset($params['created_at']) ? sanitize_text_field($params['created_at']) :get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s');
+        $created_at = isset($params['created_at']) ? sanitize_text_field($params['created_at']) :current_time('mysql');
 
 
         global $wpdb;
@@ -522,7 +522,7 @@ class ComboStorePurchases
             'supplier_id'     => $supplier_id,
             'note'            => $note,
             'created_at'      => $created_at,
-            'updated_at'      => get_date_from_gmt(current_time('mysql'), 'Y-m-d H:i:s'),
+            'updated_at'      => current_time('mysql'),
         );
 
         $format = array(
