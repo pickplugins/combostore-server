@@ -28,6 +28,12 @@ use Firebase\JWT\Key;
  * the method's own amount. Free shipping and local pickup methods charge no
  * class costs.
  *
+ * Weight classes: a class with min_weight and/or max_weight (NULL = no limit,
+ * both ends inclusive) also counts as "in the cart" when the parcel weight is
+ * in its range. The parcel weight is worked out here from the products /
+ * variations (variation weight wins when set) times each line's quantity, in
+ * the store's own weight unit; a parcel with no known weight matches none.
+ *
  * Routes (POST, combo-store/v2, staff only):
  *   get_shipping_classes       - every class, with how many products use it
  *   save_shipping_class        - create ({ name, ... }) or update ({ id, ... })
@@ -141,7 +147,16 @@ class ComboStoreShippingClasses
             'type'        => self::type($row['type']),
             'priority'    => (int) $row['priority'],
             'status'      => (int) $row['status'],
+            'min_weight'  => isset($row['min_weight']) && $row['min_weight'] !== null ? (float) $row['min_weight'] : null,
+            'max_weight'  => isset($row['max_weight']) && $row['max_weight'] !== null ? (float) $row['max_weight'] : null,
         ];
+    }
+
+    /** A weight limit from the dashboard: a number >= 0, or null for "no limit". */
+    private static function weight_limit($value)
+    {
+        if ($value === null || $value === '' || !is_numeric($value)) return null;
+        return round(max(0, (float) $value), 3);
     }
 
     /** A slug from the name, unused by any other class. */
@@ -226,6 +241,80 @@ class ComboStoreShippingClasses
     }
 
     /**
+     * The parcel weight: each line's weight (the variation's when it has one,
+     * else the product's) times its quantity, read from the database. Lines
+     * without a quantity count once. Store weight unit, 3 decimals.
+     *
+     * @param array $items [{ product_id, variation_id, quantity }]
+     */
+    public static function cart_parcel_weight($items)
+    {
+        global $wpdb;
+        if (!is_array($items)) return 0.0;
+
+        $lines = [];
+        foreach (array_slice($items, 0, 200) as $item) {
+            if (!is_array($item)) continue;
+            $product_id = absint($item['product_id'] ?? $item['id'] ?? 0);
+            if (!$product_id) continue;
+            $quantity = isset($item['quantity']) ? absint($item['quantity']) : 1;
+            $lines[] = [$product_id, absint($item['variation_id'] ?? 0), min($quantity, 100000)];
+        }
+        if (!$lines) return 0.0;
+
+        $pids = array_values(array_unique(array_column($lines, 0)));
+        $product_weight = [];
+        foreach ($wpdb->get_results($wpdb->prepare(
+            "SELECT product_id, weight FROM {$wpdb->prefix}cstore_products WHERE product_id IN (" . implode(',', array_fill(0, count($pids), '%d')) . ")",
+            ...$pids
+        ), ARRAY_A) as $row) {
+            $product_weight[(int) $row['product_id']] = (float) $row['weight'];
+        }
+
+        $variation_weight = [];
+        $vids = array_values(array_filter(array_unique(array_column($lines, 1))));
+        if ($vids) {
+            foreach ($wpdb->get_results($wpdb->prepare(
+                "SELECT id, product_id, weight FROM {$wpdb->prefix}cstore_products_variations WHERE id IN (" . implode(',', array_fill(0, count($vids), '%d')) . ")",
+                ...$vids
+            ), ARRAY_A) as $row) {
+                $variation_weight[(int) $row['id']] = ['product_id' => (int) $row['product_id'], 'weight' => (float) $row['weight']];
+            }
+        }
+
+        $total = 0.0;
+        foreach ($lines as [$pid, $vid, $quantity]) {
+            $weight = 0.0;
+            /* Only a variation of this product counts, so a forged id can't borrow another's weight. */
+            if ($vid && isset($variation_weight[$vid]) && $variation_weight[$vid]['product_id'] === $pid) {
+                $weight = $variation_weight[$vid]['weight'];
+            }
+            if ($weight <= 0) $weight = $product_weight[$pid] ?? 0.0;
+            if ($weight > 0) $total += $weight * $quantity;
+        }
+
+        return round($total, 3);
+    }
+
+    /** Slugs of the active classes whose weight range holds this parcel weight. */
+    public static function weight_class_slugs($weight)
+    {
+        global $wpdb;
+        $weight = (float) $weight;
+        if ($weight <= 0) return [];
+
+        $table = self::classes_table();
+        return array_map('strval', (array) $wpdb->get_col($wpdb->prepare(
+            "SELECT slug FROM $table
+             WHERE status = 1 AND (min_weight IS NOT NULL OR max_weight IS NOT NULL)
+               AND (min_weight IS NULL OR min_weight <= %f)
+               AND (max_weight IS NULL OR max_weight >= %f)",
+            $weight,
+            $weight
+        )));
+    }
+
+    /**
      * Each active class among $slugs, priced for this method: the method's
      * rate for it, else the class's default. [{ slug, name, cost, type }]
      */
@@ -285,7 +374,11 @@ class ComboStoreShippingClasses
      */
     public static function with_class_charges($methods, $items, $subtotal)
     {
-        $slugs = self::cart_class_slugs($items);
+        $product_slugs = self::cart_class_slugs($items);
+        $parcel_weight = self::cart_parcel_weight($items);
+        $weight_slugs = self::weight_class_slugs($parcel_weight);
+        $slugs = array_values(array_unique(array_merge($product_slugs, $weight_slugs)));
+
         foreach ($methods as $method) {
             $is_object = is_object($method);
             $type = $is_object ? ($method->type ?? '') : ($method['type'] ?? '');
@@ -293,11 +386,17 @@ class ComboStoreShippingClasses
             $amount = (float) ($is_object ? ($method->amount ?? 0) : ($method['amount'] ?? 0));
 
             $rates = in_array($type, self::NO_CLASS_COST_METHODS, true) ? [] : self::rates_for_method($id, $slugs);
+            /* by_weight: the class is here because of the parcel weight, not a product's class. */
+            foreach ($rates as &$rate) {
+                $rate['by_weight'] = in_array($rate['slug'], $weight_slugs, true) && !in_array($rate['slug'], $product_slugs, true);
+            }
+            unset($rate);
             $charge = self::class_charge($rates, $subtotal);
 
             if ($is_object) {
                 $method->class_rates = $rates;
                 $method->class_charge = $charge;
+                $method->parcel_weight = $parcel_weight;
                 $method->total = round($amount + $charge, 2);
             }
         }
@@ -354,9 +453,16 @@ class ComboStoreShippingClasses
             'type'        => self::type($body['type'] ?? 'fixed'),
             'priority'    => intval($body['priority'] ?? 0),
             'status'      => isset($body['status']) ? (rest_sanitize_boolean($body['status']) ? 1 : 0) : 1,
+            /* Both empty = not a weight class. NULL is written as SQL NULL. */
+            'min_weight'  => self::weight_limit($body['min_weight'] ?? null),
+            'max_weight'  => self::weight_limit($body['max_weight'] ?? null),
             'updated_at'  => current_time('mysql'),
         ];
-        $format = ['%s', '%s', '%f', '%s', '%d', '%d', '%s'];
+        $format = ['%s', '%s', '%f', '%s', '%d', '%d', '%f', '%f', '%s'];
+
+        if ($data['min_weight'] !== null && $data['max_weight'] !== null && $data['max_weight'] < $data['min_weight']) {
+            $this->refuse('The maximum weight must be at least the minimum weight.');
+        }
 
         if ($id) {
             if (!$wpdb->get_var($wpdb->prepare("SELECT id FROM $table WHERE id = %d", $id))) $this->refuse('That shipping class no longer exists.');

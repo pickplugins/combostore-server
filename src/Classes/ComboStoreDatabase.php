@@ -65,7 +65,7 @@ class ComboStoreDatabase
         update_option('combo_store_activities_schema', self::ACTIVITIES_SCHEMA_VERSION, false);
     }
 
-    const SHIPPING_SCHEMA_VERSION = 1;
+    const SHIPPING_SCHEMA_VERSION = 2;
 
     /**
      * Shipping classes (ComboStoreShippingClasses):
@@ -79,6 +79,8 @@ class ComboStoreDatabase
      *
      * v1 also imports the classes the dashboard used to keep in the
      * `shippingClasses` store setting, then drops that key.
+     * v2 adds min_weight / max_weight (NULL = no limit): a class with either
+     * set also applies when the order's parcel weight falls in that range.
      */
     public static function shipping_tables_sql()
     {
@@ -97,6 +99,8 @@ class ComboStoreDatabase
             type varchar(10) NOT NULL DEFAULT 'fixed',
             priority int(11) NOT NULL DEFAULT 0,
             status tinyint(1) NOT NULL DEFAULT 1,
+            min_weight decimal(12,3) NULL DEFAULT NULL,
+            max_weight decimal(12,3) NULL DEFAULT NULL,
             created_at datetime NOT NULL,
             updated_at datetime NOT NULL,
             PRIMARY KEY  (id),

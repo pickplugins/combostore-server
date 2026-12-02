@@ -42,6 +42,7 @@ use Firebase\JWT\Key;
  *   update_form_entries  - staff: mark read / unread
  *   delete_form_entries  - staff: delete entries and their files
  *   get_form_file        - staff: the bytes of one uploaded file
+ *   export_form_entries  - staff: the entries matching the list filters as CSV
  */
 class ComboStoreForms
 {
@@ -67,6 +68,9 @@ class ComboStoreForms
     const UPLOAD_FOLDER = 'cstore-forms';
     const STATUSES = ['unread', 'read'];
 
+    /* Rows one CSV export may hold. */
+    const EXPORT_LIMIT = 10000;
+
     public function __construct()
     {
         add_action('rest_api_init', array($this, 'maybe_upgrade_schema'), 5);
@@ -75,7 +79,7 @@ class ComboStoreForms
 
     public function register_routes()
     {
-        foreach (['submit_form', 'get_form_entries', 'get_form_entry', 'update_form_entries', 'delete_form_entries', 'get_form_file'] as $route) {
+        foreach (['submit_form', 'get_form_entries', 'get_form_entry', 'update_form_entries', 'delete_form_entries', 'get_form_file', 'export_form_entries'] as $route) {
             register_rest_route('combo-store/v2', '/' . $route, array(
                 'methods'  => 'POST',
                 'callback' => array($this, $route),
@@ -182,10 +186,14 @@ class ComboStoreForms
         return mb_substr((string) $name, 0, 64);
     }
 
+    /** formFields.js fieldName: options.name, else the label, else the block id. */
     public static function field_name(array $node)
     {
-        $name = self::clean_name($node['options']['name'] ?? '');
-        return $name !== '' ? $name : self::clean_name($node['id'] ?? '');
+        foreach (['name', 'label'] as $key) {
+            $name = self::clean_name($node['options'][$key] ?? '');
+            if (preg_match('/[a-z0-9]/', $name)) return $name;
+        }
+        return self::clean_name($node['id'] ?? '');
     }
 
     private static function opt(array $node, $key, $default = null)
@@ -840,17 +848,14 @@ class ComboStoreForms
         return $entry;
     }
 
-    public function get_form_entries($request)
+    /**
+     * WHERE (on alias e) and its arguments for the list filters: form_id,
+     * status, search, and the date range from date_range() (both days
+     * included, in the site's time zone like created_at).
+     */
+    private function entry_filters(array $b)
     {
-        $staff = $this->staff($request);
-        if (is_wp_error($staff)) return $staff;
-
         global $wpdb;
-        $table = $this->table();
-        $b = $this->body($request);
-        $page = max(1, absint($b['page'] ?? 1));
-        $per_page = min(200, max(1, absint($b['per_page'] ?? 20)));
-
         $where = ['1=1'];
         $args = [];
         if (!empty($b['form_id'])) {
@@ -868,7 +873,67 @@ class ComboStoreForms
             $args[] = $like;
             $args[] = $like;
         }
+        [$from, $to] = self::date_range($b);
+        if ($from) {
+            $where[] = 'e.created_at >= %s';
+            $args[] = $from . ' 00:00:00';
+        }
+        if ($to) {
+            $where[] = 'e.created_at < %s';
+            $args[] = gmdate('Y-m-d', strtotime($to . ' 00:00:00 UTC') + DAY_IN_SECONDS) . ' 00:00:00';
+        }
         $where_sql = implode(' AND ', $where);
+        return [$where_sql, $args];
+    }
+
+    /* Date presets the list offers; date_range() works out their days. */
+    const DATE_PRESETS = ['today', 'yesterday', '7d', '30d', 'month', 'lastmonth', 'year'];
+
+    /**
+     * [from, to, preset] as YYYY-MM-DD ('' = open end). A known date_preset is
+     * worked out from today in the site's time zone (Settings > General), the
+     * clock created_at is stored in, and wins over date_from / date_to; else
+     * those two are used, a malformed date ignored.
+     */
+    public static function date_range(array $b)
+    {
+        $preset = (string) ($b['date_preset'] ?? '');
+        if (in_array($preset, self::DATE_PRESETS, true)) {
+            $today = new \DateTimeImmutable('today', wp_timezone());
+            $f = function (\DateTimeImmutable $d) { return $d->format('Y-m-d'); };
+            switch ($preset) {
+                case 'today':     return [$f($today), $f($today), $preset];
+                case 'yesterday': $y = $today->modify('-1 day'); return [$f($y), $f($y), $preset];
+                case '7d':        return [$f($today->modify('-6 days')), $f($today), $preset];
+                case '30d':       return [$f($today->modify('-29 days')), $f($today), $preset];
+                case 'month':     return [$f($today->modify('first day of this month')), $f($today), $preset];
+                case 'lastmonth': return [$f($today->modify('first day of last month')), $f($today->modify('last day of last month')), $preset];
+                case 'year':      return [$today->format('Y') . '-01-01', $f($today), $preset];
+            }
+        }
+        return [self::filter_date($b['date_from'] ?? ''), self::filter_date($b['date_to'] ?? ''), ''];
+    }
+
+    /* A real calendar date as YYYY-MM-DD, or ''. */
+    private static function filter_date($value)
+    {
+        $value = (string) $value;
+        if (!preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $value, $m)) return '';
+        return checkdate((int) $m[2], (int) $m[3], (int) $m[1]) ? $value : '';
+    }
+
+    public function get_form_entries($request)
+    {
+        $staff = $this->staff($request);
+        if (is_wp_error($staff)) return $staff;
+
+        global $wpdb;
+        $table = $this->table();
+        $b = $this->body($request);
+        $page = max(1, absint($b['page'] ?? 1));
+        $per_page = min(200, max(1, absint($b['per_page'] ?? 20)));
+
+        [$where_sql, $args] = $this->entry_filters($b);
 
         $total = (int) $wpdb->get_var($args ? $wpdb->prepare("SELECT COUNT(*) FROM $table e WHERE $where_sql", $args) : "SELECT COUNT(*) FROM $table e WHERE $where_sql");
         $rows = $wpdb->get_results($wpdb->prepare(
@@ -884,6 +949,8 @@ class ComboStoreForms
         return [
             'total' => $total,
             'max_pages' => (int) ceil($total / $per_page),
+            // The days the date filter used, so the list can show what a preset meant in site time.
+            'date_range' => array_combine(['from', 'to', 'preset'], self::date_range($b)),
             'entries' => array_map(function ($row) {
                 return $this->shape_entry($row);
             }, (array) $rows),
@@ -891,6 +958,70 @@ class ComboStoreForms
                 return ['form_id' => $f['form_id'], 'form_name' => $f['form_name'], 'total' => (int) $f['total'], 'unread' => (int) $f['unread'], 'last_at' => $f['last_at']];
             }, (array) $forms),
         ];
+    }
+
+    /* A cell that starts like a formula would run in Excel / Sheets: quote it (plain numbers such as -5 are left alone). */
+    private static function csv_cell($value)
+    {
+        $value = (string) $value;
+        if ($value !== '' && !is_numeric($value) && strpbrk($value[0], "=+-@\t\r") !== false) $value = "'" . $value;
+        return $value;
+    }
+
+    /**
+     * The entries matching the list filters (form_id, status, search) as a
+     * CSV download, newest first, at most EXPORT_LIMIT. Columns: entry, date,
+     * form, status, page, account, then one per field name in the order the
+     * fields first appear (several forms share a column when a name repeats).
+     * Choices are written as their labels, files as their names. UTF-8 with a
+     * BOM so Excel reads Bangla and other scripts.
+     */
+    public function export_form_entries($request)
+    {
+        $staff = $this->staff($request);
+        if (is_wp_error($staff)) return $staff;
+
+        global $wpdb;
+        $table = $this->table();
+        [$where_sql, $args] = $this->entry_filters($this->body($request));
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT e.*, u.display_name AS user_name FROM $table e LEFT JOIN {$wpdb->users} u ON u.ID = e.userid WHERE $where_sql ORDER BY e.id DESC LIMIT %d",
+            array_merge($args, [self::EXPORT_LIMIT])
+        ), ARRAY_A);
+
+        $columns = [];
+        $entries = [];
+        foreach ((array) $rows as $row) {
+            $fields = json_decode((string) $row['fields'], true);
+            $values = [];
+            foreach ((array) $fields as $field) {
+                if (!is_array($field) || !isset($field['name'])) continue;
+                $name = (string) $field['name'];
+                if (!isset($columns[$name])) $columns[$name] = (string) ($field['label'] ?? '') !== '' ? $field['label'] : $name;
+                $values[$name] = self::value_text($field);
+            }
+            $entries[] = [$row, $values];
+        }
+
+        $out = fopen('php://temp', 'w+');
+        fwrite($out, "\xEF\xBB\xBF");
+        fputcsv($out, array_map([self::class, 'csv_cell'], array_merge(['Entry', 'Received', 'Form', 'Status', 'Page', 'Account'], array_values($columns))));
+        foreach ($entries as [$row, $values]) {
+            $line = [$row['id'], $row['created_at'], $row['form_name'], $row['status'], $row['page_url'], $row['user_name'] ?? ''];
+            foreach (array_keys($columns) as $name) $line[] = $values[$name] ?? '';
+            fputcsv($out, array_map([self::class, 'csv_cell'], $line));
+        }
+        rewind($out);
+        $csv = stream_get_contents($out);
+        fclose($out);
+
+        nocache_headers();
+        header('Content-Type: text/csv; charset=utf-8');
+        header('Content-Length: ' . strlen($csv));
+        header('Content-Disposition: attachment; filename="form-entries-' . gmdate('Y-m-d') . '.csv"');
+        header('X-Export-Rows: ' . count($entries));
+        echo $csv;
+        exit;
     }
 
     private function entry_row($id)

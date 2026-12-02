@@ -80,9 +80,13 @@ class ComboStoreOrders
         $delivery_location = isset($params['delivery_location']) ? stripslashes_deep($params['delivery_location']) : [];
         $assign_to      = isset($params['assign_to']) ? stripslashes_deep($params['assign_to']) : [];
         $meta      = $this->order_meta_array(isset($params['meta']) ? stripslashes_deep($params['meta']) : []);
-        unset($meta['customer_ip'], $meta['phone_fraud']);
+        unset($meta['customer_ip'], $meta['phone_fraud'], $meta['shipping_check']);
         if (!empty($context['customer_ip']) && is_array($context['customer_ip'])) {
             $meta['customer_ip'] = $context['customer_ip'];
+        }
+        /* How the server re-priced shipping at checkout (ComboStoreRest::reprice_order_shipping). */
+        if (!empty($context['shipping_check']) && is_array($context['shipping_check'])) {
+            $meta['shipping_check'] = $context['shipping_check'];
         }
         /* The billing phone's delivery history at order time (ComboStoreRest::order_phone_fraud). */
         if (!empty($context['phone_fraud']) && is_array($context['phone_fraud'])) {
@@ -1805,11 +1809,15 @@ class ComboStoreOrders
     {
         global $wpdb;
         $new = $this->order_meta_array($meta);
-        unset($new['customer_ip'], $new['referrer'], $new['phone_fraud']);
+        unset($new['customer_ip'], $new['referrer'], $new['phone_fraud'], $new['shipping_check']);
 
         $stored = $this->order_meta_array($wpdb->get_var($wpdb->prepare("SELECT meta FROM {$wpdb->prefix}cstore_orders WHERE id = %d", absint($order_id))));
         if (!empty($stored['customer_ip'])) {
             $new['customer_ip'] = $stored['customer_ip'];
+        }
+        /* The checkout's shipping re-price is a record of placement, kept through edits. */
+        if (!empty($stored['shipping_check'])) {
+            $new['shipping_check'] = $stored['shipping_check'];
         }
         /* The phone check made when the order was placed. */
         if (!empty($stored['phone_fraud'])) {

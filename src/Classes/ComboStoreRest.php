@@ -3306,7 +3306,7 @@ class ComboStoreRest
         }
 
         $args = [];
-        foreach (['paged', 'per_page', 'order', 'keyword', 'event', 'source', 'country', 'visitor', 'userid', 'product_id', 'from_date', 'to_date'] as $key) {
+        foreach (['paged', 'per_page', 'order', 'keyword', 'event', 'source', 'country', 'visitor', 'userid', 'product_id', 'from_date', 'to_date', 'daily'] as $key) {
             if (isset($request[$key])) $args[$key] = $request[$key];
         }
 
@@ -12914,6 +12914,345 @@ class ComboStoreRest
     }
 
     /**
+     * The order's lines priced by the server, the same way the storefront
+     * prices them (AddToCartView / CartView):
+     *
+     * - a variation line: the variation's sale price, else its regular price;
+     * - simple (or no price type): sale price, else regular; with bulk prices
+     *   the tier the quantity reaches is also accepted, and so is the regular
+     *   price (CartView falls back to it below the lowest tier);
+     * - bargain / pay what you want: the shopper picks the price, so it only
+     *   has to reach the product's minimum;
+     * - a "subscription" line of a product with subscriptions on: each of the
+     *   above less the product's subscribe discount (lib/subscriptionCart.js);
+     * - a setup-fee line (product 0, meta.setup_fee_for): that product's setup
+     *   fee, and every subscribed line whose product has a fee needs one.
+     *
+     * Prices come from cstore_products / cstore_products_variations, never
+     * the body. Unknown or unpublished products are errors.
+     *
+     * @return array { subtotal (server), changed: [{ index, product_id,
+     *   variation_id, title, sent, price }], errors: string[] }
+     */
+    private function reprice_order_items($order)
+    {
+        global $wpdb;
+        $out = ['subtotal' => 0.0, 'changed' => [], 'errors' => []];
+        $lines = isset($order['cartItems']) && is_array($order['cartItems']) ? array_values($order['cartItems']) : [];
+        if (!$lines) {
+            $out['errors'][] = 'Your cart is empty.';
+            return $out;
+        }
+
+        $money = function ($v) {
+            return round((float) $v, 2);
+        };
+        $products = [];
+        $variations = [];
+        $load_product = function ($id) use (&$products, $wpdb) {
+            if (!array_key_exists($id, $products)) {
+                $row = $wpdb->get_row($wpdb->prepare(
+                    "SELECT p.product_id, p.price_type, p.regular_price, p.sale_price, p.bulk_prices, p.pwyw_min_price, p.bargain_min_price, p.subscription, w.post_status, w.post_type
+                     FROM {$wpdb->prefix}cstore_products p JOIN {$wpdb->posts} w ON w.ID = p.product_id WHERE p.product_id = %d",
+                    $id
+                ), ARRAY_A);
+                $products[$id] = $row ?: null;
+            }
+            return $products[$id];
+        };
+        $subscription_of = function ($row) {
+            $s = json_decode((string) ($row['subscription'] ?? ''), true);
+            if (!is_array($s) || empty($s['enable']) || $s['enable'] === 'false') return null;
+            return [
+                'discount'  => min(100, max(0, (float) ($s['discount'] ?? 0))),
+                'setup_fee' => max(0, (float) ($s['setup_fee'] ?? 0)),
+            ];
+        };
+
+        $fees_owed = [];   // product_id => setup fee, per subscribed line
+        $fees_sent = [];   // product_id => [prices]
+
+        foreach ($lines as $index => $line) {
+            if (!is_array($line)) {
+                $out['errors'][] = 'Your cart has an invalid item.';
+                continue;
+            }
+            $product_id = absint($line['product_id'] ?? $line['id'] ?? 0);
+            $variation_id = absint($line['variation_id'] ?? 0);
+            $quantity = (int) ($line['quantity'] ?? 0);
+            $sent = $money($line['price'] ?? 0);
+            $title = sanitize_text_field((string) ($line['title'] ?? ''));
+
+            if ($quantity < 1) {
+                $out['errors'][] = 'Every item needs a quantity of at least 1.';
+                continue;
+            }
+
+            /* Setup-fee lines (withSetupFeeLines) are checked against the subscribed lines below. */
+            if (!$product_id) {
+                $fee_for = absint(is_array($line['meta'] ?? null) ? ($line['meta']['setup_fee_for'] ?? 0) : 0);
+                if (!$fee_for) {
+                    $out['errors'][] = 'Your cart has an item that is not a product.';
+                    continue;
+                }
+                $fees_sent[$fee_for][] = ['index' => $index, 'price' => $sent, 'quantity' => $quantity, 'title' => $title];
+                continue;
+            }
+
+            $product = $load_product($product_id);
+            if (!$product || $product['post_type'] !== 'cmb_product' || $product['post_status'] !== 'publish') {
+                $out['errors'][] = ($title !== '' ? $title . ' is' : 'An item in your cart is') . ' no longer available.';
+                continue;
+            }
+
+            $subscription = ($line['purchase_type'] ?? '') === 'subscription' ? $subscription_of($product) : null;
+            $discounted = function ($price) use ($subscription, $money) {
+                return $subscription ? $money((float) $price * (1 - $subscription['discount'] / 100)) : $money($price);
+            };
+
+            $accepted = [];      // exact unit prices that are right
+            $minimum = null;     // or: any price at or above this
+
+            if ($variation_id) {
+                if (!isset($variations[$variation_id])) {
+                    $variations[$variation_id] = $wpdb->get_row($wpdb->prepare(
+                        "SELECT id, product_id, regular_price, sale_price FROM {$wpdb->prefix}cstore_products_variations WHERE id = %d",
+                        $variation_id
+                    ), ARRAY_A) ?: null;
+                }
+                $variation = $variations[$variation_id];
+                if (!$variation || (int) $variation['product_id'] !== $product_id) {
+                    $out['errors'][] = ($title !== '' ? $title . ' is' : 'An item in your cart is') . ' no longer available.';
+                    continue;
+                }
+                $accepted[] = (float) $variation['sale_price'] > 0 ? $variation['sale_price'] : $variation['regular_price'];
+            } else {
+                $type = (string) $product['price_type'];
+                if ($type === 'pwyw') {
+                    $minimum = max(0, (float) $product['pwyw_min_price']);
+                } elseif ($type === 'bargain') {
+                    $minimum = max(0, (float) $product['bargain_min_price']);
+                } else {
+                    $accepted[] = (float) $product['sale_price'] > 0 ? $product['sale_price'] : $product['regular_price'];
+
+                    $tiers = json_decode((string) $product['bulk_prices'], true);
+                    if (is_array($tiers) && $tiers) {
+                        $reached = null;
+                        foreach ($tiers as $tier) {
+                            $tier_qty = (int) ($tier['quantity'] ?? 0);
+                            if ($tier_qty > 0 && $quantity >= $tier_qty && ($reached === null || $tier_qty > $reached['q'])) {
+                                $reached = ['q' => $tier_qty, 'price' => (float) ($tier['unitPrice'] ?? 0)];
+                            }
+                        }
+                        if ($reached) $accepted[] = $reached['price'];
+                        $accepted[] = $product['regular_price'];
+                    }
+                }
+            }
+
+            if ($minimum !== null) {
+                $floor = $discounted($minimum);
+                $ok = $sent >= $floor - 0.005;
+                $right = $ok ? $sent : $floor;
+            } else {
+                $accepted = array_values(array_unique(array_map($discounted, $accepted)));
+                $ok = false;
+                foreach ($accepted as $price) {
+                    if (abs($price - $sent) < 0.01) $ok = true;
+                }
+                $right = $ok ? $sent : $accepted[0];
+            }
+
+            if (!$ok) {
+                $out['changed'][] = [
+                    'index'        => $index,
+                    'product_id'   => $product_id,
+                    'variation_id' => $variation_id,
+                    'title'        => $title,
+                    'sent'         => $sent,
+                    'price'        => $right,
+                ];
+            }
+            $out['subtotal'] += $right * $quantity;
+
+            if ($subscription && $subscription['setup_fee'] > 0) {
+                $fees_owed[$product_id][] = $money($subscription['setup_fee']);
+            }
+        }
+
+        /* Setup fees: one per subscribed line, at the product's fee; a missing one is a changed total. */
+        foreach ($fees_owed as $product_id => $owed) {
+            $sent_fees = $fees_sent[$product_id] ?? [];
+            foreach ($owed as $i => $fee) {
+                $got = $sent_fees[$i] ?? null;
+                if (!$got || abs($got['price'] - $fee) >= 0.01 || $got['quantity'] !== 1) {
+                    $out['changed'][] = [
+                        'index'        => $got ? $got['index'] : -1,
+                        'product_id'   => 0,
+                        'variation_id' => 0,
+                        'title'        => $got ? $got['title'] : 'Setup fee',
+                        'sent'         => $got ? $got['price'] : 0,
+                        'price'        => $fee,
+                        'setup_fee_for' => $product_id,
+                    ];
+                }
+                $out['subtotal'] += $fee;
+            }
+            unset($fees_sent[$product_id]);
+        }
+        /* A fee line for nothing subscribed only overcharges - refuse it as an invalid cart. */
+        if ($fees_sent) {
+            $out['errors'][] = 'Your cart has a setup fee for an item that is not a subscription.';
+        }
+
+        $out['subtotal'] = $money($out['subtotal']);
+        return $out;
+    }
+
+    /**
+     * The order's shipping as the server prices it, or null when there is
+     * nothing to price (no method chosen, or the chosen one is not offered for
+     * the address - checkout_shipping_method_error refuses that when methods
+     * are required).
+     *
+     * Same inputs the checkout gives find_shipping_methods: the address
+     * (shipping, else billing), the lines ({ product_id, variation_id,
+     * quantity } - setup-fee lines have no product and are skipped) and the
+     * items subtotal (for percent class costs). The method's `total` is its
+     * amount plus the class charge (ComboStoreShippingClasses).
+     *
+     * @return array|null { method_id, method, quoted, class_charge,
+     *   parcel_weight, sent, charged, waived_by ('' | coupon | discount_rule),
+     *   checked_at }
+     */
+    private function reprice_order_shipping($order)
+    {
+        $chosen = is_scalar($order['shipping_method'] ?? null) ? trim((string) $order['shipping_method']) : '';
+        if ($chosen === '') {
+            return null;
+        }
+
+        $country = trim((string) ($order['shipping_country'] ?? ''));
+        $city = trim((string) ($order['shipping_city'] ?? ''));
+        if ($country === '') {
+            $country = (string) ($order['billing_country'] ?? '');
+        }
+        if ($city === '') {
+            $city = (string) ($order['billing_city'] ?? '');
+        }
+
+        $items = [];
+        foreach ((isset($order['cartItems']) && is_array($order['cartItems']) ? $order['cartItems'] : []) as $line) {
+            if (!is_array($line)) continue;
+            $product_id = absint($line['product_id'] ?? $line['id'] ?? 0);
+            if (!$product_id) continue;
+            $items[] = [
+                'product_id'   => $product_id,
+                'variation_id' => absint($line['variation_id'] ?? 0),
+                'quantity'     => max(1, absint($line['quantity'] ?? 1)),
+            ];
+        }
+        $subtotal = max(0, (float) ($order['subtotal_amount'] ?? 0));
+
+        $found = (new ComboStoreShipping())->find_shipping_methods([
+            'country'  => $country,
+            'city'     => $city,
+            'items'    => $items,
+            'subtotal' => $subtotal,
+        ]);
+
+        $method = null;
+        foreach ((isset($found['methods']) && is_array($found['methods']) ? $found['methods'] : []) as $offered) {
+            $id = (string) (is_array($offered) ? ($offered['id'] ?? '') : ($offered->id ?? ''));
+            if ($id === $chosen) {
+                $method = (array) $offered;
+                break;
+            }
+        }
+        if (!$method) {
+            return null;
+        }
+
+        $quoted = round(max(0, (float) ($method['total'] ?? $method['amount'] ?? 0)), 2);
+        $sent = round(max(0, (float) ($order['shipping_amount'] ?? 0)), 2);
+
+        /* A shipping_amount of 0 against a priced method is a claimed free delivery. */
+        $waived_by = ($quoted > 0 && $sent < 0.01) ? $this->order_shipping_waiver($order, $subtotal) : '';
+
+        return [
+            'method_id'     => $chosen,
+            'method'        => sanitize_text_field((string) ($method['name'] ?? '')),
+            'quoted'        => $quoted,
+            'class_charge'  => round((float) ($method['class_charge'] ?? 0), 2),
+            'parcel_weight' => (float) ($method['parcel_weight'] ?? 0),
+            'sent'          => $sent,
+            'charged'       => $waived_by !== '' ? 0.0 : $quoted,
+            'waived_by'     => $waived_by,
+            'checked_at'    => current_time('mysql'),
+        ];
+    }
+
+    /**
+     * Why this order's shipping may be free, or '' when nothing checkable
+     * says so:
+     * - `coupon`: coupon_code names a published coupon, inside its dates, that
+     *   gives free delivery (type free_shipping or its "also free shipping"
+     *   switch), with the subtotal inside its min / max spend.
+     * - `discount_rule`: the store has an enabled Discount Rules rule whose
+     *   action is free shipping. The rules run in the browser
+     *   (extensions/discount-rules), so their conditions are not re-checked
+     *   here; the order records which reason was used.
+     */
+    private function order_shipping_waiver($order, $subtotal)
+    {
+        $code = is_scalar($order['coupon_code'] ?? null) ? sanitize_text_field((string) $order['coupon_code']) : '';
+        if ($code !== '') {
+            $ids = get_posts([
+                'post_type'   => 'coupon',
+                'post_status' => 'publish',
+                'meta_key'    => 'couponCode',
+                'meta_value'  => $code,
+                'fields'      => 'ids',
+                'numberposts' => 1,
+            ]);
+            $coupon_id = $ids ? (int) $ids[0] : 0;
+
+            if ($coupon_id) {
+                $free = get_post_meta($coupon_id, 'couponType', true) === 'free_shipping'
+                    || get_post_meta($coupon_id, 'freeShipping', true) === 'yes';
+
+                $now = time();
+                $start = (string) get_post_meta($coupon_id, 'startDate', true);
+                $end = (string) get_post_meta($coupon_id, 'endDate', true);
+                $in_dates = ($start === '' || strtotime($start) === false || strtotime($start) < $now)
+                    && ($end === '' || strtotime($end) === false || strtotime($end) > $now);
+
+                $min_spend = (float) get_post_meta($coupon_id, 'minSpend', true);
+                $max_spend = (float) get_post_meta($coupon_id, 'maxSpend', true);
+                $in_spend = !($min_spend > 0 && $subtotal < $min_spend) && !($max_spend > 0 && $subtotal > $max_spend);
+
+                if ($free && $in_dates && $in_spend) {
+                    return 'coupon';
+                }
+            }
+        }
+
+        $settings = get_option('combo_store_settings', []);
+        $rules = is_array($settings) ? ($settings['discountRules'] ?? []) : [];
+        if (is_string($rules)) {
+            $rules = json_decode($rules, true);
+        }
+        foreach (is_array($rules) ? $rules : [] as $rule) {
+            if (!is_array($rule) || (isset($rule['enabled']) && $rule['enabled'] === false)) continue;
+            if (($rule['action']['type'] ?? '') === 'free_shipping') {
+                return 'discount_rule';
+            }
+        }
+
+        return '';
+    }
+
+    /**
      * Why an order's billing country / city do not pass "Make Country & City
      * required?", or '' when they do: a country, and one of its cities when
      * the storefront offers cities for it (includes/checkout-cities.php,
@@ -13266,6 +13605,92 @@ class ComboStoreRest
         }
 
         /*
+            Item re-price: each line's unit price is worked out again from the
+            product / variation (reprice_order_items). A line that does not
+            match is refused with `prices_changed` and the right prices, which
+            the checkout writes into the cart so the shopper sees the new total
+            before placing the order again; the subtotal must then add up.
+            Skipped for staff and "incomplete" captures, like the checks above.
+        */
+        $items_check = null;
+        if ($order_status !== 'incomplete' && !$is_staff) {
+            $items_check = $this->reprice_order_items($body_arr);
+
+            if (!empty($items_check['errors'])) {
+                die(wp_json_encode(array(
+                    'status'  => 'failed',
+                    'code'    => 'invalid_items',
+                    'message' => implode(' ', array_unique($items_check['errors'])),
+                )));
+            }
+
+            if (!empty($items_check['changed'])) {
+                die(wp_json_encode(array(
+                    'status'  => 'failed',
+                    'code'    => 'prices_changed',
+                    'message' => 'Some prices in your cart have changed. Your cart has been updated - please review the new total and place the order again.',
+                    'lines'   => $items_check['changed'],
+                )));
+            }
+
+            if (abs($items_check['subtotal'] - round((float) ($body_arr['subtotal_amount'] ?? 0), 2)) >= 0.01) {
+                die(wp_json_encode(array(
+                    'status'          => 'failed',
+                    'code'            => 'prices_changed',
+                    'message'         => 'Your cart total has changed. Please review it and place the order again.',
+                    'subtotal_amount' => $items_check['subtotal'],
+                    'lines'           => [],
+                )));
+            }
+        }
+
+        /*
+            Shipping re-price: the chosen method is priced again here (method
+            amount + shipping class / weight class charge, from the products
+            themselves). A shipping_amount that does not match is refused
+            rather than silently changed, so the shopper never pays a total
+            they were not shown; the checkout fetches fresh prices on
+            `shipping_changed`. A 0 against a priced method passes only with a
+            free-shipping reason the server can check. Skipped for staff and
+            "incomplete" captures, like the checks above.
+        */
+        $shipping_check = null;
+        if ($order_status !== 'incomplete' && !$is_staff) {
+            $shipping_check = $this->reprice_order_shipping($body_arr);
+
+            if ($shipping_check && abs($shipping_check['charged'] - $shipping_check['sent']) >= 0.01) {
+                die(wp_json_encode(array(
+                    'status'          => 'failed',
+                    'code'            => 'shipping_changed',
+                    'message'         => sprintf('Shipping for this order is %s, not %s. Please review the updated total and place the order again.', $shipping_check['charged'], $shipping_check['sent']),
+                    'shipping_amount' => $shipping_check['charged'],
+                )));
+            }
+        }
+
+        /*
+            The total has to be what the checked parts add up to: items +
+            shipping - discount, never below 0 (CartView's cartTotalPay).
+            discount_amount (coupon + automatic discounts) is still taken as
+            sent, but it can no longer hide inside a lowered total.
+        */
+        if ($items_check) {
+            $expected_total = max(0, round(
+                $items_check['subtotal'] + max(0, (float) ($body_arr['shipping_amount'] ?? 0)) - max(0, (float) ($body_arr['discount_amount'] ?? 0)),
+                2
+            ));
+
+            if (abs($expected_total - round((float) ($body_arr['total_amount'] ?? 0), 2)) >= 0.01) {
+                die(wp_json_encode(array(
+                    'status'       => 'failed',
+                    'code'         => 'totals_mismatch',
+                    'message'      => 'The order total does not add up. Please review your cart and place the order again.',
+                    'total_amount' => $expected_total,
+                )));
+            }
+        }
+
+        /*
             Fraud Checker extension checks (Dashboard -> Store -> Fraud Checker).
             Skipped for "incomplete" orders and for staff, like the MOQ check.
         */
@@ -13404,6 +13829,9 @@ class ComboStoreRest
             dashboard are not the customer, so their address is not recorded.
         */
         $order_context = [];
+        if ($shipping_check) {
+            $order_context['shipping_check'] = $shipping_check;
+        }
         if (!$is_staff) {
             $located = class_exists('ComboStore\Classes\ComboStoreGeoIp') ? ComboStoreGeoIp::request_country() : ['ip' => $_SERVER['REMOTE_ADDR'] ?? '', 'country' => '', 'source' => 'none'];
             $order_ip = filter_var($located['ip'] ?? '', FILTER_VALIDATE_IP) ? $located['ip'] : '';

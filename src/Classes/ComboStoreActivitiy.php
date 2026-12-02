@@ -233,13 +233,57 @@ class ComboStoreActivitiy
             $countries[(string) $r['c']] = (int) $r['n'];
         }
 
-        return [
+        $result = [
             'total'     => $total,
             'max_pages' => (int) ceil($total / $per_page),
             'posts'     => $posts,
             'events'    => $events,
             'countries' => $countries,
         ];
+
+        /*
+            Per-day series for the dashboard's graph view, only when asked
+            (`daily`): every filter applies, and the days run over the filter's
+            dates, or the last 30 days without them, at most 366 days (the
+            latest). Each day: events, and unique visitors (a signed-in user,
+            else an IP). Days with nothing are 0.
+        */
+        if (!empty($args['daily'])) {
+            $tz = wp_timezone();
+            $to_day = preg_match('/^\d{4}-\d{2}-\d{2}$/', $to) ? new \DateTime($to, $tz) : new \DateTime('today', $tz);
+            $from_day = preg_match('/^\d{4}-\d{2}-\d{2}$/', $from) ? new \DateTime($from, $tz) : (clone $to_day)->modify('-29 days');
+            if ($from_day > $to_day) $from_day = clone $to_day;
+            if ((int) $from_day->diff($to_day)->days > 365) $from_day = (clone $to_day)->modify('-365 days');
+
+            $range = $filters;
+            $range['from'] = ['datetime >= %s', [$from_day->format('Y-m-d') . ' 00:00:00']];
+            $range['to'] = ['datetime <= %s', [$to_day->format('Y-m-d') . ' 23:59:59']];
+            $sql = [];
+            $dp = [];
+            foreach ($range as $f) {
+                $sql[] = $f[0];
+                $dp = array_merge($dp, $f[1]);
+            }
+
+            $by_day = [];
+            foreach ($wpdb->get_results($wpdb->prepare(
+                "SELECT DATE(datetime) d, COUNT(id) n,
+                        COUNT(DISTINCT CASE WHEN userid > 0 THEN CONCAT('u', userid) ELSE CONCAT('i', COALESCE(ip, '')) END) v
+                 FROM $table WHERE " . implode(' AND ', $sql) . " GROUP BY d",
+                $dp
+            ), ARRAY_A) as $r) {
+                $by_day[(string) $r['d']] = ['events' => (int) $r['n'], 'visitors' => (int) $r['v']];
+            }
+
+            $daily = [];
+            for ($day = clone $from_day; $day <= $to_day; $day->modify('+1 day')) {
+                $key = $day->format('Y-m-d');
+                $daily[] = ['date' => $key] + ($by_day[$key] ?? ['events' => 0, 'visitors' => 0]);
+            }
+            $result['daily'] = $daily;
+        }
+
+        return $result;
     }
 
 
