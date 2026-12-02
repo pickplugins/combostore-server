@@ -213,7 +213,7 @@ class RedxCourier
 
         $order_items = isset($orderData['order_items']) ? $orderData['order_items'] : [];
 
-        $item_description = '';
+        $item_descriptions = [];
         $total_weight = 0;
         $total_quantity = 0;
 
@@ -225,19 +225,45 @@ class RedxCourier
             $total_weight += ((float) ($get_product->weight ?? 0)) * $quantity;
             $total_quantity += $quantity;
 
-            $product_name = trim(preg_replace('/\s+/', ' ', html_entity_decode(get_the_title($product_id))));
-            $item_description .= $product_name . ' X ' . $quantity . ',';
+            $item_descriptions[] = \cstore_courier_item_name($order_item) . ' x ' . $quantity;
+        }
+        $item_description = implode(', ', $item_descriptions);
+
+        /* Redx requires delivery_area + delivery_area_id. The dashboard sends the
+           area name; the id is looked up from GET /areas when not given. */
+        $delivery_area = trim((string) ($data['delivery_area'] ?? ''));
+        $delivery_area_id = absint($data['delivery_area_id'] ?? 0);
+        if ($delivery_area === '' && !$delivery_area_id) {
+            $delivery_area = trim((string) ($orderData['billing_city'] ?? ''));
+        }
+        if (!$delivery_area_id && $delivery_area !== '') {
+            $area = $this->findArea($delivery_area);
+            if ($area) {
+                $delivery_area_id = (int) $area['id'];
+                $delivery_area = (string) $area['name'];
+            }
+        }
+        if (!$delivery_area_id) {
+            return [
+                'success' => false,
+                'message' => 'Redx delivery area not found' . ($delivery_area !== '' ? ': ' . $delivery_area : '') . '. Pick an area from the Redx area list.',
+                'errors'  => [],
+            ];
         }
 
         $order = [
-            "pickup_store_id" => $this->store_id,
-            "merchant_invoice_id" => $order_id,
+            "pickup_store_id" => $this->store_id !== '' ? (int) $this->store_id : null,
+            "merchant_invoice_id" => (string) $order_id,
             "customer_name" => $orderData['billing_name'],
             "customer_phone" => $orderData['billing_phone'],
             "recipient_email" => $orderData['billing_email'],
             "customer_address" => $orderData['billing_address'],
-            "cash_collection_amount" => $orderData['total_amount'],
-            "parcel_weight" => $total_weight,
+            "delivery_area" => $delivery_area,
+            "delivery_area_id" => $delivery_area_id,
+            "cash_collection_amount" => (string) $orderData['total_amount'],
+            "value" => (int) round((float) $orderData['total_amount']),
+            // Product weight is kg; Redx wants whole grams.
+            "parcel_weight" => max(1, (int) round($total_weight * 1000)),
             "item_quantity" => $total_quantity,
             "item_type" => $item_type,
             "instruction" => '',
@@ -245,25 +271,30 @@ class RedxCourier
             "delivery_type" => $delivery_type,
         ];
 
+        if ($order['pickup_store_id'] === null) {
+            unset($order['pickup_store_id']); // Redx then uses the default pickup store
+        }
+
         try {
             $redx_response = $this->createParcel($order);
         } catch (Exception $e) {
             return ['success' => false, 'message' => $e->getMessage(), 'errors' => []];
         }
 
-        $type = isset($redx_response['type']) ? $redx_response['type'] : false;
+        // Redx answers {"tracking_id": "..."}; data.tracking_id is accepted too.
+        $result = is_array($redx_response) ? $redx_response : [];
+        $tracking_code = (string) ($result['tracking_id'] ?? ($result['data']['tracking_id'] ?? ''));
 
-        if ($type != 'success') {
+        if ($tracking_code === '') {
             $response['success'] = false;
-            $response['message'] = 'Order sent to courier failed';
+            $response['message'] = 'Order sent to courier failed'
+                . (!empty($result['message']) ? ': ' . sanitize_text_field((string) $result['message']) : '');
             $response['errors'] = [];
             return $response;
         }
 
-        $result = isset($redx_response['data']) ? $redx_response['data'] : [];
-
-        $consignment_id = isset($result['consignment_id']) ? $result['consignment_id'] : '';
-        $tracking_code = isset($result['tracking_id']) ? $result['tracking_id'] : '';
+        // Redx has no separate consignment id; its webhooks send tracking_number.
+        $consignment_id = '';
 
         $response['status'] = 'success';
         $response['message'] = 'Order sent to courier successfully';
@@ -299,7 +330,33 @@ class RedxCourier
     {
         $url = $this->base_url . "/areas";
 
-        return $this->request("POST", $url, []);
+        return $this->request("GET", $url);
+    }
+
+    /** Redx area by name (case/space-insensitive), cached for a day. */
+    private function findArea($name)
+    {
+        $areas = get_transient('cstore_redx_areas');
+        if (!is_array($areas)) {
+            try {
+                $res = $this->getAreas();
+            } catch (Exception $e) {
+                return null;
+            }
+            $areas = is_array($res['areas'] ?? null) ? $res['areas'] : [];
+            if ($areas) set_transient('cstore_redx_areas', $areas, DAY_IN_SECONDS);
+        }
+
+        $norm = function ($s) {
+            return strtolower(trim(preg_replace('/\s+/', ' ', (string) $s)));
+        };
+        $want = $norm($name);
+        foreach ($areas as $area) {
+            if (isset($area['id'], $area['name']) && $norm($area['name']) === $want) {
+                return $area;
+            }
+        }
+        return null;
     }
 
     /**
@@ -312,7 +369,8 @@ class RedxCourier
         $headers = [
             "Content-Type: application/json",
             "Accept: application/json",
-            "x-api-key: " . $this->api_key
+            // Redx Open API: "API-ACCESS-TOKEN: Bearer <jwt>" (a pasted "Bearer " is not doubled).
+            "API-ACCESS-TOKEN: Bearer " . preg_replace('/^Bearer\s+/i', '', $this->api_key)
         ];
 
         curl_setopt($ch, CURLOPT_URL, $url);

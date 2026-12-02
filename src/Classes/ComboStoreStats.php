@@ -2051,76 +2051,75 @@ class ComboStoreStats
 
 
 
+    /**
+     * A dashboard range bound as a full datetime. The overview passes either a
+     * date ("2026-11-24") or a datetime ("2026-11-24 00:00:00"); only the date
+     * part is used, so the time is not added twice.
+     */
+    private function range_bound($value, $time)
+    {
+        $date = substr(trim((string) $value), 0, 10);
+        return preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) ? "$date $time" : '';
+    }
+
+    /**
+     * Purchases made in the range (created_at), whether paid yet or not -
+     * the dashboard's Total Purchase. Cancelled / refunded / failed purchases
+     * count for nothing, as in ComboStoreSuppliers::VOID_STATUSES.
+     */
     function get_purchase_total_amount($args = [])
     {
-
-        $start_date = $args['start_date'] ?? null;
-        $end_date = $args['end_date'] ?? null;
-
         global $wpdb;
 
         $table = $wpdb->prefix . 'cstore_purchases';
+        $query = "SELECT SUM(total_amount) FROM $table WHERE COALESCE(status, '') NOT IN ('cancelled', 'canceled', 'refunded', 'failed')";
+        $params = [];
 
-        $query = "SELECT SUM(total_amount)
-              FROM $table
-              WHERE payment_status = %s";
-
-        $params = ['paid'];
-
-        if (!empty($start_date)) {
+        $start = $this->range_bound($args['start_date'] ?? '', '00:00:00');
+        $end = $this->range_bound($args['end_date'] ?? '', '23:59:59');
+        if ($start !== '') {
             $query .= " AND created_at >= %s";
-            $params[] = $start_date . ' 00:00:00';
+            $params[] = $start;
         }
-
-        if (!empty($end_date)) {
+        if ($end !== '') {
             $query .= " AND created_at <= %s";
-            $params[] = $end_date . ' 23:59:59';
+            $params[] = $end;
         }
 
-        $prepared_query = $wpdb->prepare($query, $params);
-
-        $total = $wpdb->get_var($prepared_query);
+        $total = $wpdb->get_var($params ? $wpdb->prepare($query, $params) : $query);
 
         return $total ? floatval($total) : 0;
     }
 
-
-
-
-
+    /**
+     * Expenses recorded in the range (created_at), whether paid yet or not -
+     * the dashboard's Total Expense, which Net Profit also takes off. Expenses
+     * have no status of their own, so only a refunded / failed / cancelled
+     * payment status leaves one out.
+     */
     function get_expenses_total_amount($args = [])
     {
-
-        $start_date = $args['start_date'] ?? null;
-        $end_date = $args['end_date'] ?? null;
-
         global $wpdb;
 
         $table = $wpdb->prefix . 'cstore_expenses';
+        $query = "SELECT SUM(total_amount) FROM $table WHERE COALESCE(payment_status, '') NOT IN ('cancelled', 'canceled', 'refunded', 'failed')";
+        $params = [];
 
-        $query = "SELECT SUM(total_amount)
-              FROM $table
-              WHERE payment_status = %s";
-
-        $params = ['paid'];
-
-        if (!empty($start_date)) {
+        $start = $this->range_bound($args['start_date'] ?? '', '00:00:00');
+        $end = $this->range_bound($args['end_date'] ?? '', '23:59:59');
+        if ($start !== '') {
             $query .= " AND created_at >= %s";
-            $params[] = $start_date . ' 00:00:00';
+            $params[] = $start;
         }
-
-        if (!empty($end_date)) {
+        if ($end !== '') {
             $query .= " AND created_at <= %s";
-            $params[] = $end_date . ' 23:59:59';
+            $params[] = $end;
         }
 
-        $prepared_query = $wpdb->prepare($query, $params);
-
-        $total = $wpdb->get_var($prepared_query);
+        $total = $wpdb->get_var($params ? $wpdb->prepare($query, $params) : $query);
 
         return $total ? floatval($total) : 0;
     }
-
 
 
 
@@ -2379,10 +2378,14 @@ class ComboStoreStats
         return $total ? $total : 0;
     }
 
+    /**
+     * Published products. Store products are the cmb_product post type
+     * (ComboStorePostTypes); counting 'product' (WooCommerce's type) always gave 0.
+     */
     function total_products()
     {
 
-        $count_posts = wp_count_posts('product');
+        $count_posts = wp_count_posts('cmb_product');
 
         $total = isset($count_posts->publish) ? $count_posts->publish : 0;
 
@@ -2671,119 +2674,13 @@ class ComboStoreStats
     }
 
     /**
-     * Products sold to one city in range - the same orders and address rules as
-     * get_top_locations (not void, created in range, billing city else
-     * shipping city). Answers with:
-     * - cities: every city with orders in range, busiest first (for a picker)
-     * - country / city: the city answered for - the one asked for, or the busiest
-     * - items: its products by units sold (orders, revenue = quantity x price)
-     * Items sold without a product id are grouped by name, as Top Selling does.
-     */
-    function get_top_products_by_city($args = [])
-    {
-        global $wpdb;
-        $orders_table = $wpdb->prefix . 'cstore_orders';
-        $items_table = $wpdb->prefix . 'cstore_order_items';
-
-        $per_page = min(max((int) ($args['per_page'] ?? 10), 1), 50);
-        $paged = max((int) ($args['paged'] ?? 1), 1);
-
-        $ymd = function ($v) {
-            $v = substr((string) $v, 0, 10);
-            return preg_match('/^\d{4}-\d{2}-\d{2}$/', $v) ? $v : '';
-        };
-        $start_date = $ymd($args['start_date'] ?? '');
-        $end_date = $ymd($args['end_date'] ?? '');
-
-        $void = "'" . implode("','", array_map('esc_sql', self::REFERRER_VOID_STATUSES)) . "'";
-        $where = "COALESCE(o.status, '') NOT IN ($void)";
-        if ($start_date) $where .= $wpdb->prepare(" AND o.created_at >= %s", $start_date . ' 00:00:00');
-        if ($end_date) $where .= $wpdb->prepare(" AND o.created_at <= %s", $end_date . ' 23:59:59');
-
-        $col = function ($name) {
-            return "COALESCE(NULLIF(NULLIF(TRIM(o.billing_$name), ''), '0'), NULLIF(NULLIF(TRIM(o.shipping_$name), ''), '0'), '')";
-        };
-        $country_sql = "UPPER(" . $col('country') . ")";
-        $city_sql = $col('city');
-
-        /* Cities with orders in range (orders without a city are left out). */
-        $cities = $wpdb->get_results(
-            "SELECT $country_sql country, $city_sql city, COUNT(*) orders
-             FROM $orders_table o WHERE $where AND $city_sql <> ''
-             GROUP BY 1, 2 ORDER BY orders DESC, city ASC LIMIT 200",
-            ARRAY_A
-        ) ?: [];
-        foreach ($cities as &$c) $c['orders'] = (int) $c['orders'];
-        unset($c);
-
-        $country = strtoupper(sanitize_text_field((string) ($args['country'] ?? '')));
-        $city = sanitize_text_field((string) ($args['city'] ?? ''));
-        $known = false;
-        foreach ($cities as $c) {
-            if ($c['country'] === $country && strtolower($c['city']) === strtolower($city)) { $known = true; $city = $c['city']; break; }
-        }
-        /* An unknown or missing city (e.g. after the range changed) falls back to the busiest. */
-        if (!$known) {
-            $country = $cities[0]['country'] ?? '';
-            $city = $cities[0]['city'] ?? '';
-        }
-
-        $response = [
-            'start_date' => $start_date,
-            'end_date'   => $end_date,
-            'cities'     => $cities,
-            'country'    => $country,
-            'city'       => $city,
-            'paged'      => $paged,
-            'total'      => 0,
-            'max_pages'  => 1,
-            'items'      => [],
-        ];
-        if ($city === '') return $response;
-
-        $where .= $wpdb->prepare(" AND $country_sql = %s AND LOWER($city_sql) = %s", $country, strtolower($city));
-        $group_by = "IF(oi.product_id > 0, CONCAT('id-', oi.product_id), oi.product_name)";
-
-        $total = (int) $wpdb->get_var(
-            "SELECT COUNT(*) FROM (SELECT 1 FROM $items_table oi JOIN $orders_table o ON o.id = oi.order_id
-             WHERE $where GROUP BY $group_by) g"
-        );
-
-        /* $where is already prepared, so the page is added as plain integers (no second prepare). */
-        $items = $wpdb->get_results(
-            "SELECT MAX(oi.product_id) product_id, MAX(oi.product_name) product_name,
-                    SUM(oi.quantity) units, COUNT(DISTINCT oi.order_id) orders, SUM(oi.quantity * oi.price) revenue
-             FROM $items_table oi JOIN $orders_table o ON o.id = oi.order_id
-             WHERE $where GROUP BY $group_by
-             ORDER BY units DESC, revenue DESC, product_id ASC LIMIT " . (int) $per_page . " OFFSET " . (int) (($paged - 1) * $per_page),
-            ARRAY_A
-        ) ?: [];
-
-        foreach ($items as &$item) {
-            $id = absint($item['product_id']);
-            $title = $id ? get_the_title($id) : '';
-            $item['product_id'] = $id;
-            if ($title) $item['product_name'] = html_entity_decode($title);
-            $item['product_exists'] = $id > 0 && get_post_status($id) !== false;
-            $item['product_image'] = $id ? (get_the_post_thumbnail_url($id, 'thumbnail') ?: '') : '';
-            $item['units'] = (int) $item['units'];
-            $item['orders'] = (int) $item['orders'];
-            $item['revenue'] = round((float) $item['revenue'], 2);
-        }
-        unset($item);
-
-        $response['total'] = $total;
-        $response['max_pages'] = max(1, (int) ceil($total / $per_page));
-        $response['items'] = $items;
-        return $response;
-    }
-
-    /**
      * One day's orders (created_at on that date, as stored - the same clock the
      * other dashboard ranges use). Trashed orders and abandoned checkouts
      * (incomplete / draft) are left out - the latter are only counted, as
      * `abandoned`; cancelled / failed / refunded orders are listed and counted
      * by status but not in revenue. Yesterday is compared up to the same time of day.
+     * `status` narrows the listed orders (items, paging) to one status - "pending"
+     * includes orders with none; the day's totals and by_status stay whole.
      */
     function get_today_orders($args = [])
     {
@@ -2799,6 +2696,7 @@ class ComboStoreStats
 
         $per_page = min(max((int) ($args['per_page'] ?? 8), 1), 50);
         $paged = max((int) ($args['paged'] ?? 1), 1);
+        $status = sanitize_key((string) ($args['status'] ?? ''));
 
         $void = "'" . implode("','", array_map('esc_sql', self::REFERRER_VOID_STATUSES)) . "'";
         $not_placed = "'" . implode("','", array_map('esc_sql', self::NOT_PLACED_STATUSES)) . "'";
@@ -2842,11 +2740,20 @@ class ComboStoreStats
         $peak = $wpdb->get_row("SELECT HOUR(created_at) h, COUNT(*) n FROM $table WHERE $day GROUP BY 1 ORDER BY n DESC, h DESC LIMIT 1", ARRAY_A);
 
         $total = (int) ($sum['orders'] ?? 0);
+
+        /* The listed orders, narrowed to `status` when one is asked for. */
+        $list_where = $on_day('o.');
+        $listed = $total;
+        if ($status !== '') {
+            $list_where .= $wpdb->prepare(" AND COALESCE(NULLIF(o.status, ''), 'pending') = %s", $status);
+            $listed = (int) $wpdb->get_var("SELECT COUNT(*) FROM $table o WHERE $list_where");
+        }
+
         $orders = $wpdb->get_results(
             "SELECT o.id, o.billing_name, o.billing_city, o.billing_country, o.total_amount, o.status, o.payment_status,
                     o.payment_method, o.created_at,
                     (SELECT COALESCE(SUM(oi.quantity), 0) FROM $items_table oi WHERE oi.order_id = o.id) units
-             FROM $table o WHERE " . $on_day('o.') . "
+             FROM $table o WHERE $list_where
              ORDER BY o.created_at DESC, o.id DESC
              LIMIT " . (int) $per_page . " OFFSET " . (int) (($paged - 1) * $per_page),
             ARRAY_A
@@ -2875,8 +2782,10 @@ class ComboStoreStats
             'by_status'   => $by_status,
             'abandoned'   => $abandoned,
             'peak_hour'   => $peak ? ['hour' => (int) $peak['h'], 'orders' => (int) $peak['n']] : null,
+            'status'      => $status,
+            'listed'      => $listed,
             'paged'       => $paged,
-            'max_pages'   => max(1, (int) ceil($total / $per_page)),
+            'max_pages'   => max(1, (int) ceil($listed / $per_page)),
             'items'       => $orders,
         ];
     }

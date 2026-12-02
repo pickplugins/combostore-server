@@ -48,6 +48,7 @@ class ComboStoreRecaptcha
         'newsletter' => '/combo-store/v2/mkt_subscribe',
         'track_order' => '/combo-store/v2/track_order',
         'checkout' => '/combo-store/v2/create_order',
+        'forms' => '/combo-store/v2/submit_form',
     ];
 
     public function __construct()
@@ -401,8 +402,8 @@ class ComboStoreRecaptcha
 
         $forms = [];
         foreach (array_keys(self::FORMS) as $form) {
-            /* New installs protect the forms bots go for: sign-in, sign-up, codes, reviews, newsletter. */
-            $default = in_array($form, ['login', 'register', 'otp', 'comment', 'newsletter'], true);
+            /* New installs protect the forms bots go for: sign-in, sign-up, codes, reviews, newsletter, Form Maker forms. */
+            $default = in_array($form, ['login', 'register', 'otp', 'comment', 'newsletter', 'forms'], true);
             $forms[$form] = isset($s['forms'][$form]) ? (bool) $s['forms'][$form] : $default;
         }
 

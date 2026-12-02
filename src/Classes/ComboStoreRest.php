@@ -144,16 +144,6 @@ class ComboStoreRest
                 'permission_callback' => '__return_true',
             )
         );
-        /* Dashboard "Top Products by City": products sold to one billing city. */
-        register_rest_route(
-            'combo-store/v2',
-            '/get_top_products_by_city',
-            array(
-                'methods'  => 'POST',
-                'callback' => array($this, 'get_top_products_by_city'),
-                'permission_callback' => '__return_true',
-            )
-        );
         /* Dashboard "Top Locations": orders by billing country / city. */
         register_rest_route(
             'combo-store/v2',
@@ -249,6 +239,26 @@ class ComboStoreRest
             )
         );
 
+
+        register_rest_route(
+            'combo-store/v2',
+            '/check_customer_phone_fraud',
+            array(
+                'methods'  => 'POST',
+                'callback' => array($this, 'check_customer_phone_fraud'),
+                'permission_callback' => '__return_true',
+            )
+        );
+
+        register_rest_route(
+            'combo-store/v2',
+            '/check_order_phone_fraud',
+            array(
+                'methods'  => 'POST',
+                'callback' => array($this, 'check_order_phone_fraud'),
+                'permission_callback' => '__return_true',
+            )
+        );
 
         register_rest_route(
             'combo-store/v2',
@@ -9025,28 +9035,6 @@ class ComboStoreRest
         die(wp_json_encode((new ComboStoreStats())->get_today_orders($body)));
     }
 
-    public function get_top_products_by_city($request)
-    {
-        $token = $request->get_header('Authorization');
-        if (!$token) {
-            return new WP_Error('missing_token', 'Authorization token is required', array('status' => 401));
-        }
-        try {
-            $decoded_token = JWT::decode(str_replace('Bearer ', '', $token), new Key(JWT_AUTH_SECRET_KEY, 'HS256'));
-        } catch (Exception $e) {
-            return new WP_Error('invalid_token', 'Invalid or expired token', array('status' => 401));
-        }
-        $user_id = $decoded_token->sub ?? $decoded_token->user_id ?? $decoded_token->data->user->id ?? null;
-        if (!$user_id) {
-            return new WP_Error('invalid_token', 'User ID not found in token', array('status' => 401));
-        }
-
-        $body = json_decode($request->get_body(), true);
-        if (!is_array($body)) $body = [];
-
-        die(wp_json_encode((new ComboStoreStats())->get_top_products_by_city($body)));
-    }
-
     public function get_top_locations($request)
     {
         $token = $request->get_header('Authorization');
@@ -13375,8 +13363,14 @@ class ComboStoreRest
 
                 if ($order_phone !== '') {
                     if ($min_score > 0) {
-                        $service = isset($fraud_config['mobilefraudcheck']['service']) ? $fraud_config['mobilefraudcheck']['service'] : '';
-                        $score = $this->checkout_phone_score($order_phone, $service);
+                        /* The phone's saved fraud data (user meta) or a fresh report from
+                           the picked service and the courier accounts, as the order records
+                           it. Nothing answered means no score: the order is let through,
+                           and the same services are not asked a second time. */
+                        $known = $this->order_phone_fraud($order_phone, $this->order_fraud_user($request, $body_arr, $is_staff));
+                        $score = $known
+                            ? ['total' => (int) $known['data']['total_parcel'], 'ratio' => (float) $known['data']['success_ratio']]
+                            : null;
 
                         if ($score && $score['total'] > 0 && $score['ratio'] < $min_score) {
                             die(wp_json_encode(array(
@@ -13424,8 +13418,35 @@ class ComboStoreRest
             }
         }
 
+        /*
+            The billing phone's delivery history (fraud services), saved as
+            meta.phone_fraud. Read from the customer's user meta first - one key
+            per phone number - and looked up only when that is missing or old.
+            Not for "incomplete" captures, which are saved while the shopper
+            types.
+        */
+        $phone_fraud = null;
+        if ($order_status !== 'incomplete') {
+            $fraud_phone = !empty($body_arr['billing_phone']) ? $body_arr['billing_phone'] : ($body_arr['shipping_phone'] ?? '');
+            if ($this->phone_fraud_meta_key($fraud_phone) !== '') {
+                $phone_fraud = $this->order_phone_fraud($fraud_phone, $this->order_fraud_user($request, $body_arr, $is_staff));
+                if ($phone_fraud) {
+                    $order_context['phone_fraud'] = $phone_fraud['data'] + ['cached' => $phone_fraud['cached']];
+                }
+            }
+        }
+
         $order_response = $ComboStoreOrders->create_order($body_arr, $order_context);
         $order_id = isset($order_response['order_id']) ? $order_response['order_id'] : 0;
+
+        /* Kept on the order's customer (a guest's account is made by the order). */
+        if ($phone_fraud && $order_id) {
+            global $wpdb;
+            $order_user = (int) $wpdb->get_var($wpdb->prepare("SELECT userid FROM {$wpdb->prefix}cstore_orders WHERE id = %d", $order_id));
+            if ($order_user && (!$phone_fraud['cached'] || $phone_fraud['user_id'] !== $order_user)) {
+                update_user_meta($order_user, $this->phone_fraud_meta_key($fraud_phone), $phone_fraud['data']);
+            }
+        }
         $order_hash = isset($order_response['order_hash']) ? $order_response['order_hash'] : "";
 
 
@@ -13444,82 +13465,28 @@ class ComboStoreRest
         die(wp_json_encode($response));
     }
     /**
-     * A phone's courier delivery record for the checkout fraud score:
-     * ['total' => parcels, 'ratio' => success % 0-100, 'source' => ..], or
-     * null when no lookup answered (the caller then allows the order).
-     *
-     * `steadfast` asks Steadfast only; `couriers` asks every set-up courier
-     * account (Steadfast, Pathao, RedX, Paperfly, Carry Bee) and adds their parcels up.
-     * `bdcourier` (the default) and `fraudchecker` use that service's
-     * all-courier totals and fall back to the courier accounts when it is
-     * not set up or fails. Timeouts are kept short because the customer is
-     * waiting on the order button.
+     * The customer whose user meta holds an order phone's saved fraud data:
+     * the signed-in shopper, the customer staff picked in the dashboard, or
+     * the account the billing email belongs to (guests). 0 when none yet.
      */
-    private function checkout_phone_score($phone, $service)
+    private function order_fraud_user($request, $body_arr, $is_staff)
     {
-        if ($service === 'steadfast' || $service === 'couriers') {
-            // straight to the courier accounts below
-        } elseif ($service === 'fraudchecker') {
-            $fcl = new FraudCheckerLink();
-
-            if ($fcl->available()) {
-                $fc = $fcl->check($phone, false, 8);
-
-                if (!empty($fc['success'])) {
-                    return ['total' => (int) $fc['total_parcel'], 'ratio' => (float) $fc['success_ratio'], 'source' => 'fraudchecker'];
-                }
+        if ($is_staff) {
+            $picked = absint($body_arr['userid'] ?? 0);
+            if ($picked) {
+                return $picked;
             }
         } else {
-            $settings = get_option('combo_store_settings');
-            $api_key = $settings['apiKeys']['bdcourier']['key'] ?? '';
-
-            if ($api_key && $service !== 'fraudchecker') {
-                $res = wp_remote_post('https://api.bdcourier.com/courier-check', [
-                    'timeout' => 8,
-                    'headers' => [
-                        'Content-Type'  => 'application/json',
-                        'Authorization' => 'Bearer ' . $api_key,
-                    ],
-                    'body' => wp_json_encode(['phone' => $phone]),
-                ]);
-
-                if (!is_wp_error($res) && (int) wp_remote_retrieve_response_code($res) === 200) {
-                    $body = json_decode(wp_remote_retrieve_body($res), true);
-                    $list = is_array($body) ? ($body['data'] ?? $body['courierData'] ?? null) : null;
-                    $summary = is_array($list) && isset($list['summary']) && is_array($list['summary']) ? $list['summary'] : null;
-
-                    if ($summary && isset($summary['total_parcel']) && is_numeric($summary['total_parcel'])) {
-                        $total = (int) $summary['total_parcel'];
-                        $success = isset($summary['success_parcel']) && is_numeric($summary['success_parcel']) ? (int) $summary['success_parcel'] : 0;
-                        $ratio = isset($summary['success_ratio']) && is_numeric($summary['success_ratio'])
-                            ? (float) $summary['success_ratio']
-                            : ($total > 0 ? $success / $total * 100 : 0);
-
-                        return ['total' => $total, 'ratio' => $ratio, 'source' => 'bdcourier'];
-                    }
-                }
+            $token_user = (int) $this->request_user_id($request);
+            if ($token_user) {
+                return $token_user;
             }
         }
 
-        $ids = $service === 'steadfast' ? ['steadfast'] : ['steadfast', 'pathao', 'redx', 'paperfly', 'carrybee'];
-        $total = $success = 0;
-        $sources = [];
+        $email = sanitize_email((string) ($body_arr['billing_email'] ?? ''));
+        $user = $email ? get_user_by('email', $email) : false;
 
-        foreach ($this->own_courier_fraud_checks($phone, $ids, false, 6, 20) as $id => $result) {
-            /* Only real counts score; a Pathao rating alone does not.
-               Steadfast results always carry counts (no has_counts key). */
-            if (!empty($result['success']) && ($result['has_counts'] ?? true)) {
-                $total += (int) $result['total_parcel'];
-                $success += (int) $result['success_parcel'];
-                $sources[] = $id;
-            }
-        }
-
-        if (!$sources) {
-            return null;
-        }
-
-        return ['total' => $total, 'ratio' => $total > 0 ? $success / $total * 100 : 0, 'source' => implode('+', $sources)];
+        return $user ? (int) $user->ID : 0;
     }
 
     /**
@@ -19056,6 +19023,206 @@ class ComboStoreRest
 
 
 
+        $response = $this->mobile_fraud_report($phone, !empty($request['force']));
+
+        $responses['errors'] = false;
+        $responses['data'] = $response;
+        die(wp_json_encode($responses));
+    }
+
+    /**
+     * Look a phone up for staff and keep the answer on the customer (user meta,
+     * one key per number). Without $fresh the customer's saved check is used
+     * when recent - the checkout's rule; with it the services are asked again,
+     * skipping their caches.
+     *
+     * @return array { success: true, data, cached } or { success: false, message }
+     */
+    private function phone_fraud_check_and_save($phone, $user_id, $fresh = false)
+    {
+        $key = $this->phone_fraud_meta_key($phone);
+        if ($key === '') {
+            return ['success' => false, 'message' => 'There is no phone number to check.'];
+        }
+
+        if (!$fresh && $user_id) {
+            $saved = get_user_meta($user_id, $key, true);
+            $ttl = (int) apply_filters('cstore_phone_fraud_cache_ttl', DAY_IN_SECONDS);
+            $age = is_array($saved) && !empty($saved['checked_at']) ? current_time('timestamp') - strtotime($saved['checked_at']) : null;
+            if ($age !== null && $age >= 0 && $age < $ttl && isset($saved['total_parcel'])) {
+                return ['success' => true, 'data' => $saved, 'cached' => true];
+            }
+        }
+
+        /* Staff can wait longer than a shopper at checkout. */
+        $report = $this->mobile_fraud_report($phone, $fresh, 10, 30);
+        $data = $this->phone_fraud_summary($report, $phone);
+
+        if (!$data) {
+            /* Why nothing answered: the setup message, or each service's own error. */
+            $decoded = json_decode((string) $report, true);
+            $reasons = [];
+            if (is_array($decoded)) {
+                if (!empty($decoded['message']) && is_scalar($decoded['message'])) {
+                    $reasons[] = (string) $decoded['message'];
+                }
+                if (!empty($decoded['fraudchecker_check']['message']) && empty($decoded['fraudchecker_check']['success'])) {
+                    $reasons[] = (string) $decoded['fraudchecker_check']['message'];
+                }
+                foreach ((array) ($decoded['courier_checks'] ?? []) as $check) {
+                    if (empty($check['success']) && !empty($check['message'])) {
+                        $reasons[] = (string) $check['message'];
+                    }
+                }
+            }
+
+            return [
+                'success' => false,
+                'message' => $reasons ? implode(' ', array_unique($reasons)) : 'No fraud service had an answer for this number.',
+            ];
+        }
+
+        if ($user_id) {
+            update_user_meta($user_id, $key, $data);
+        }
+
+        return ['success' => true, 'data' => $data, 'cached' => false];
+    }
+
+    /**
+     * The customers list's "Check & save": looks up one of a customer's phone
+     * numbers and saves the answer on the customer (user meta). `phone` must
+     * be a number on that account (phone, billing phone, saved phones, a
+     * phone-number sign-up's email, or a number on one of their orders); it
+     * defaults to the billing phone. Staff only.
+     *
+     * @return array { success, phone_fraud?, message? }
+     */
+    public function check_customer_phone_fraud($request)
+    {
+        $user = $this->get_ticket_user($request);
+        if (is_wp_error($user)) {
+            return $user;
+        }
+        if (!$this->is_ticket_staff($user)) {
+            return new WP_Error('forbidden', 'You are not allowed to run phone checks.', array('status' => 403));
+        }
+
+        $customer = get_user_by('id', absint($request['user_id'] ?? 0));
+        if (!$customer) {
+            return new WP_Error('not_found', 'Customer not found.', array('status' => 404));
+        }
+
+        /* The account's own numbers, keyed by their last 10 digits. */
+        $numbers = [];
+        $add_number = function ($value) use (&$numbers) {
+            $value = trim((string) $value);
+            $key = $this->phone_fraud_meta_key($value);
+            if ($key !== '' && !isset($numbers[$key])) {
+                $numbers[$key] = $value;
+            }
+        };
+        $add_number(get_user_meta($customer->ID, 'billing_phone', true));
+        $add_number(get_user_meta($customer->ID, 'phone', true));
+        foreach ((array) get_user_meta($customer->ID, 'phones', true) as $row) {
+            $add_number(is_array($row) ? ($row['phone'] ?? '') : $row);
+        }
+        $local = strstr((string) $customer->user_email, '@', true);
+        if ($local !== false && preg_match('/^\+?\d[\d\s-]{6,}$/', $local)) {
+            $add_number($local);
+        }
+        /* And the numbers the customer ordered with. */
+        global $wpdb;
+        foreach ($wpdb->get_results($wpdb->prepare(
+            "SELECT DISTINCT billing_phone, shipping_phone FROM {$wpdb->prefix}cstore_orders WHERE userid = %d LIMIT 50",
+            $customer->ID
+        )) as $row) {
+            $add_number($row->billing_phone);
+            $add_number($row->shipping_phone);
+        }
+
+        $asked = trim((string) ($request['phone'] ?? ''));
+        if ($asked !== '') {
+            $asked_key = $this->phone_fraud_meta_key($asked);
+            if ($asked_key === '' || !isset($numbers[$asked_key])) {
+                return ['success' => false, 'message' => 'That number is not on this customer\'s account.'];
+            }
+            $phone = $numbers[$asked_key];
+        } else {
+            $phone = $numbers ? reset($numbers) : '';
+        }
+
+        if ($phone === '') {
+            return ['success' => false, 'message' => 'This customer has no phone number to check.'];
+        }
+
+        $checked = $this->phone_fraud_check_and_save($phone, (int) $customer->ID, !empty($request['fresh']));
+        if (empty($checked['success'])) {
+            return $checked;
+        }
+
+        return ['success' => true, 'phone_fraud' => $checked['data'] + ['cached' => $checked['cached']]];
+    }
+    /**
+     * The order page's "Check & save": looks up the order's billing phone and
+     * saves the answer as the order's meta.phone_fraud and on its customer
+     * (user meta, one key per phone number), as placing an order does.
+     *
+     * Without `fresh` the customer's saved check for the number is used when
+     * it is recent, as at checkout; with `fresh` (Recheck) the services are
+     * asked again, skipping their caches. Staff only.
+     *
+     * @return array { success, phone_fraud?, message? }
+     */
+    public function check_order_phone_fraud($request)
+    {
+        $user = $this->get_ticket_user($request);
+        if (is_wp_error($user)) {
+            return $user;
+        }
+        if (!$this->is_ticket_staff($user)) {
+            return new WP_Error('forbidden', 'You are not allowed to run phone checks.', array('status' => 403));
+        }
+
+        global $wpdb;
+        $order = $wpdb->get_row($wpdb->prepare(
+            "SELECT id, userid, billing_phone, shipping_phone, meta FROM {$wpdb->prefix}cstore_orders WHERE id = %d",
+            absint($request['order_id'] ?? 0)
+        ));
+        if (!$order) {
+            return new WP_Error('not_found', 'Order not found.', array('status' => 404));
+        }
+
+        $phone = trim((string) ($order->billing_phone ?: $order->shipping_phone));
+        $key = $this->phone_fraud_meta_key($phone);
+        if ($key === '') {
+            return ['success' => false, 'message' => 'This order has no phone number to check.'];
+        }
+
+        $checked = $this->phone_fraud_check_and_save($phone, absint($order->userid), !empty($request['fresh']));
+        if (empty($checked['success'])) {
+            return $checked;
+        }
+
+        $ComboStoreOrders = new ComboStoreOrders();
+        $meta = $ComboStoreOrders->order_meta_array($order->meta);
+        $meta['phone_fraud'] = $checked['data'] + ['cached' => $checked['cached']];
+        $wpdb->update("{$wpdb->prefix}cstore_orders", ['meta' => wp_json_encode($meta)], ['id' => (int) $order->id], ['%s'], ['%d']);
+
+        return ['success' => true, 'phone_fraud' => $meta['phone_fraud']];
+    }
+
+    /**
+     * A phone's delivery history from the fraud service picked on the Fraud
+     * Checker screen, filled in by the store's own courier accounts - the
+     * JSON the dashboard's phone check popover reads (check_mobile_fraud).
+     *
+     * @param int|null $timeout Seconds per request (null: each service's default).
+     * @param int|null $budget  Stop starting new courier lookups after this many seconds.
+     * @return string JSON: { status, data: { id: row, summary?: row }, courier_checks?, ... }
+     */
+    private function mobile_fraud_report($phone, $force = false, $timeout = null, $budget = null)
+    {
         $settings = get_option('combo_store_settings');
 
 
@@ -19081,7 +19248,7 @@ class ComboStoreRest
             $fcl = new FraudCheckerLink();
 
             if ($fcl->available()) {
-                $fc = $fcl->check($phone, !empty($request['force']));
+                $fc = $timeout ? $fcl->check($phone, $force, $timeout) : $fcl->check($phone, $force);
 
                 if (!empty($fc['success'])) {
                     $rows = [];
@@ -19119,7 +19286,7 @@ class ComboStoreRest
                 "Authorization: Bearer $api_key"
             ]);
             curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($ch, CURLOPT_TIMEOUT, 30);
+            curl_setopt($ch, CURLOPT_TIMEOUT, $timeout ?: 30);
             $response = (string) curl_exec($ch);
             curl_close($ch);
 
@@ -19143,7 +19310,7 @@ class ComboStoreRest
             }
         }
 
-        $own = $missing ? $this->own_courier_fraud_checks($phone, $missing, !empty($request['force'])) : [];
+        $own = $missing ? $this->own_courier_fraud_checks($phone, $missing, $force, $timeout, $budget) : [];
 
         if ($own) {
             if (!is_array($decoded)) {
@@ -19187,10 +19354,128 @@ class ComboStoreRest
             ]);
         }
 
-        $responses['errors'] = false;
-        $responses['data'] = $response;
-        die(wp_json_encode($responses));
+        return $response;
     }
+
+    /** User meta key holding one phone number's saved fraud data (last 10 digits). */
+    private function phone_fraud_meta_key($phone)
+    {
+        $digits = $this->normalize_order_phone($phone);
+
+        return $digits === '' ? '' : 'cstore_phone_fraud_' . $digits;
+    }
+
+    /**
+     * The fraud report (mobile_fraud_report JSON) cut down to what an order
+     * keeps: totals over all couriers plus one row per courier. Null when no
+     * courier answered.
+     */
+    private function phone_fraud_summary($report, $phone)
+    {
+        $report = is_string($report) ? json_decode($report, true) : $report;
+        if (!is_array($report)) {
+            return null;
+        }
+
+        $rows = isset($report['data']) && is_array($report['data']) ? $report['data']
+            : (isset($report['courierData']) && is_array($report['courierData']) ? $report['courierData'] : []);
+
+        $num = function ($value) {
+            return is_numeric($value) ? $value + 0 : null;
+        };
+
+        $couriers = [];
+        foreach ($rows as $id => $row) {
+            if ($id === 'summary' || !is_array($row)) {
+                continue;
+            }
+            $couriers[sanitize_key((string) $id)] = [
+                'name'             => sanitize_text_field((string) ($row['name'] ?? $id)),
+                'total_parcel'     => $num($row['total_parcel'] ?? null),
+                'success_parcel'   => $num($row['success_parcel'] ?? null),
+                'cancelled_parcel' => $num($row['cancelled_parcel'] ?? null),
+                'success_ratio'    => $num($row['success_ratio'] ?? null),
+                'rating'           => !empty($row['rating']) ? sanitize_key((string) $row['rating']) : null,
+            ];
+        }
+
+        /* The service's own summary row when it gave one (BD Courier, Fraud
+           Checker), else the couriers added up. */
+        $summary = isset($rows['summary']) && is_array($rows['summary']) && is_numeric($rows['summary']['total_parcel'] ?? null) ? $rows['summary'] : null;
+        if ($summary) {
+            $total = (int) $summary['total_parcel'];
+            $success = (int) ($num($summary['success_parcel'] ?? null) ?? 0);
+            $cancelled = (int) ($num($summary['cancelled_parcel'] ?? null) ?? max(0, $total - $success));
+        } else {
+            $total = $success = $cancelled = 0;
+            $counted = false;
+            foreach ($couriers as $row) {
+                if ($row['total_parcel'] === null) {
+                    continue;
+                }
+                $counted = true;
+                $total += (int) $row['total_parcel'];
+                $success += (int) ($row['success_parcel'] ?? 0);
+                $cancelled += (int) ($row['cancelled_parcel'] ?? 0);
+            }
+            if (!$counted && !$couriers) {
+                return null;
+            }
+        }
+
+        return [
+            'phone'            => sanitize_text_field((string) $phone),
+            'total_parcel'     => $total,
+            'success_parcel'   => $success,
+            'cancelled_parcel' => $cancelled,
+            'success_ratio'    => $total > 0 ? round($success / $total * 100, 1) : 0,
+            'couriers'         => $couriers,
+            'checked_at'       => current_time('mysql'),
+        ];
+    }
+
+    /**
+     * An order phone's fraud data: the copy saved in the customer's user meta
+     * (one key per phone number) when it is recent, else a fresh lookup.
+     * Null when nothing answered - nothing is saved then, so the next order
+     * asks again.
+     *
+     * @return array|null ['data' => phone_fraud_summary shape, 'cached' => bool,
+     *                    'user_id' => whose meta it came from (0 for a lookup)]
+     */
+    private function order_phone_fraud($phone, $user_id)
+    {
+        $key = $this->phone_fraud_meta_key($phone);
+        if ($key === '') {
+            return null;
+        }
+
+        /* Asked once per request: the score check and the order record share it. */
+        if (array_key_exists($key, $this->phone_fraud_seen)) {
+            return $this->phone_fraud_seen[$key];
+        }
+
+        /* How long a saved check is used before asking the services again. */
+        $ttl = (int) apply_filters('cstore_phone_fraud_cache_ttl', DAY_IN_SECONDS);
+
+        $user_id = absint($user_id);
+        if ($user_id) {
+            $saved = get_user_meta($user_id, $key, true);
+            $age = is_array($saved) && !empty($saved['checked_at']) ? current_time('timestamp') - strtotime($saved['checked_at']) : null;
+
+            if ($age !== null && $age >= 0 && $age < $ttl) {
+                return $this->phone_fraud_seen[$key] = ['data' => $saved, 'cached' => true, 'user_id' => $user_id];
+            }
+        }
+
+        /* Kept short: the customer is waiting on the order button. */
+        $data = $this->phone_fraud_summary($this->mobile_fraud_report($phone, false, 6, 15), $phone);
+
+        return $this->phone_fraud_seen[$key] = $data ? ['data' => $data, 'cached' => false, 'user_id' => 0] : null;
+    }
+
+    /** order_phone_fraud answers already made in this request, by meta key. */
+    private $phone_fraud_seen = [];
 
 
 
@@ -19645,6 +19930,27 @@ class ComboStoreRest
 
         );
 
+        /*
+            The saved phone fraud checks (one user meta per phone number,
+            written when the customer places an order - order_phone_fraud),
+            newest first. Store staff only, like the orders' meta.phone_fraud.
+        */
+        if ($requester && $this->is_ticket_staff($requester)) {
+            $checks = [];
+            foreach ((array) get_user_meta($id) as $key => $values) {
+                if (strpos($key, 'cstore_phone_fraud_') !== 0) {
+                    continue;
+                }
+                $check = maybe_unserialize($values[0] ?? '');
+                if (is_array($check) && isset($check['total_parcel'])) {
+                    $checks[] = $check;
+                }
+            }
+            usort($checks, function ($x, $y) {
+                return strcmp((string) ($y['checked_at'] ?? ''), (string) ($x['checked_at'] ?? ''));
+            });
+            $response['customer']['phone_fraud'] = $checks;
+        }
 
         die(wp_json_encode($response));
     }
@@ -20087,6 +20393,34 @@ class ComboStoreRest
 
                 foreach ($posts as $post) {
                     $post->total_orders = isset($order_counts[$post->id]) ? (int) $order_counts[$post->id]->total_orders : 0;
+                }
+
+                /*
+                    Each customer's saved phone fraud checks (one user meta per
+                    phone number, written at checkout - order_phone_fraud),
+                    newest first, in one query for the page. Store staff only.
+                */
+                if ($requester && $this->is_ticket_staff($requester)) {
+                    $fraud_rows = $wpdb->get_results($wpdb->prepare(
+                        "SELECT user_id, meta_value FROM {$wpdb->usermeta} WHERE user_id IN ($placeholders) AND meta_key LIKE %s",
+                        array_merge($ids, [$wpdb->esc_like('cstore_phone_fraud_') . '%'])
+                    ));
+
+                    $fraud_by_user = [];
+                    foreach ($fraud_rows as $row) {
+                        $check = maybe_unserialize($row->meta_value);
+                        if (is_array($check) && isset($check['total_parcel'])) {
+                            $fraud_by_user[(int) $row->user_id][] = $check;
+                        }
+                    }
+
+                    foreach ($posts as $post) {
+                        $checks = $fraud_by_user[(int) $post->id] ?? [];
+                        usort($checks, function ($x, $y) {
+                            return strcmp((string) ($y['checked_at'] ?? ''), (string) ($x['checked_at'] ?? ''));
+                        });
+                        $post->phone_fraud = $checks;
+                    }
                 }
             }
 

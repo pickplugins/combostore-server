@@ -307,7 +307,7 @@ class Courrierfast
 
         $order_items = isset($orderData['order_items']) ? $orderData['order_items'] : [];
 
-        $item_description = '';
+        $item_description = [];
         $total_weight = 0;
         $total_quantity = 0;
 
@@ -319,8 +319,8 @@ class Courrierfast
             $total_weight += ((float) ($get_product->weight ?? 0)) * $quantity;
             $total_quantity += $quantity;
 
-            $product_name = trim(preg_replace('/\s+/', ' ', html_entity_decode(get_the_title($product_id))));
-            $item_description .= $product_name . ' X ' . $quantity . ',';
+            $product_name = \cstore_courier_item_name($order_item);
+            $item_description[] = $product_name . ' X ' . $quantity;
         }
 
         $order = [
@@ -339,7 +339,7 @@ class Courrierfast
             "thana" => !empty($data['thana']) ? sanitize_text_field($data['thana']) : 'rangpur sadar',
             "area" => !empty($data['area']) ? sanitize_text_field($data['area']) : '',
             "deliveryInstructions" => $deliveryInstructions,
-            "productDetails" => $item_description,
+            "productDetails" => implode(', ', $item_description),
             "deliveryServiceType" => $deliveryServiceType,
         ];
 

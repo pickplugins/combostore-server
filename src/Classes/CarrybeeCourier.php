@@ -334,7 +334,7 @@ class CarrybeeCourier
             $total_weight += ((float) ($get_product->weight ?? 0)) * $quantity;
             $total_quantity += $quantity;
 
-            $product_name = trim(preg_replace('/\s+/', ' ', html_entity_decode(get_the_title($product_id))));
+            $product_name = \cstore_courier_item_name($order_item);
             $item_description[] = $product_name . ' X ' . $quantity;
         }
 

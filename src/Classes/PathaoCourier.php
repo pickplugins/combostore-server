@@ -240,7 +240,7 @@ class PathaoCourier
 
         $order_items = isset($orderData['order_items']) ? $orderData['order_items'] : [];
 
-        $item_description = '';
+        $item_description = [];
         $total_weight = 0;
         $total_quantity = 0;
 
@@ -252,8 +252,8 @@ class PathaoCourier
             $total_weight += ((float) ($get_product->weight ?? 0)) * $quantity;
             $total_quantity += $quantity;
 
-            $product_name = trim(preg_replace('/\s+/', ' ', html_entity_decode(get_the_title($product_id))));
-            $item_description .= $product_name . ' X ' . $quantity . ',';
+            $product_name = \cstore_courier_item_name($order_item);
+            $item_description[] = $product_name . ' X ' . $quantity;
         }
 
         $order = [
@@ -268,7 +268,7 @@ class PathaoCourier
             "item_quantity" => $total_quantity,
             "item_type" => $item_type,
             "note" => '',
-            "item_description" => $item_description,
+            "item_description" => implode(', ', $item_description),
             "delivery_type" => $delivery_type,
         ];
 

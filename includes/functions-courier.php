@@ -141,7 +141,9 @@ function cstore_courier_webhook_order_status($courier, $courier_status)
 }
 
 
-/** The order this delivery belongs to, only if we sent it with this courier. */
+/** The order this delivery belongs to, only if we sent it with this courier.
+    The courier's id may be saved as consignment_id or tracking_code (Redx's
+    tracking_id is the tracking_code, and its webhook sends it as tracking_number). */
 function cstore_courier_webhook_find_order($courier, $order_ref, $consignment_id)
 {
     global $wpdb;
@@ -149,8 +151,9 @@ function cstore_courier_webhook_find_order($courier, $order_ref, $consignment_id
 
     if ($consignment_id !== '') {
         $order_id = $wpdb->get_var($wpdb->prepare(
-            "SELECT order_id FROM $table WHERE courier = %s AND consignment_id = %s ORDER BY id DESC LIMIT 1",
+            "SELECT order_id FROM $table WHERE courier = %s AND (consignment_id = %s OR tracking_code = %s) ORDER BY id DESC LIMIT 1",
             $courier,
+            $consignment_id,
             $consignment_id
         ));
         if ($order_id) {
@@ -160,8 +163,13 @@ function cstore_courier_webhook_find_order($courier, $order_ref, $consignment_id
 
     $order_ref = absint(preg_replace('/\D/', '', (string) $order_ref));
     if ($order_ref) {
+        /* With a consignment id, only a delivery that has none saved can match
+           (or tracking code) by order: an unknown consignment (an old or another parcel of the
+           same order) must not move the current one. */
         $order_id = $wpdb->get_var($wpdb->prepare(
-            "SELECT order_id FROM $table WHERE courier = %s AND order_id = %d ORDER BY id DESC LIMIT 1",
+            "SELECT order_id FROM $table WHERE courier = %s AND order_id = %d"
+                . ($consignment_id !== '' ? " AND consignment_id = '' AND tracking_code = ''" : '')
+                . " ORDER BY id DESC LIMIT 1",
             $courier,
             $order_ref
         ));
@@ -234,8 +242,9 @@ function cstore_courier_webhook_find_delivery($courier, $order_ref, $consignment
 
     if ($consignment_id !== '') {
         $row = $wpdb->get_row($wpdb->prepare(
-            "SELECT id, order_id, status FROM $table WHERE courier = %s AND consignment_id = %s ORDER BY id DESC LIMIT 1",
+            "SELECT id, order_id, status FROM $table WHERE courier = %s AND (consignment_id = %s OR tracking_code = %s) ORDER BY id DESC LIMIT 1",
             $courier,
+            $consignment_id,
             $consignment_id
         ), ARRAY_A);
         if ($row) return $row;
@@ -244,7 +253,9 @@ function cstore_courier_webhook_find_delivery($courier, $order_ref, $consignment
     $order_ref = absint(preg_replace('/\D/', '', (string) $order_ref));
     if ($order_ref) {
         $row = $wpdb->get_row($wpdb->prepare(
-            "SELECT id, order_id, status FROM $table WHERE courier = %s AND order_id = %d ORDER BY id DESC LIMIT 1",
+            "SELECT id, order_id, status FROM $table WHERE courier = %s AND order_id = %d"
+                . ($consignment_id !== '' ? " AND consignment_id = '' AND tracking_code = ''" : '')
+                . " ORDER BY id DESC LIMIT 1",
             $courier,
             $order_ref
         ), ARRAY_A);
@@ -275,6 +286,9 @@ function cstore_courier_sync_delivery_status($courier, $delivery, $courier_statu
 
     $final = apply_filters('cstore_courier_delivery_final_statuses', ['delivered', 'partial_delivered', 'returned', 'cancelled'], $courier);
     if (in_array($old, $final, true) && !in_array($new, $final, true)) return '';
+
+    // A late "delivered" must not undo a return or cancellation (out-of-order webhooks).
+    if (in_array($old, ['returned', 'cancelled'], true) && in_array($new, ['delivered', 'partial_delivered'], true)) return '';
 
     global $wpdb;
     $saved = $wpdb->update($wpdb->prefix . 'cstore_deliveries', ['status' => $new], ['id' => (int) $delivery['id']], ['%s'], ['%d']);
@@ -357,7 +371,10 @@ function cstore_courier_webhook_handle($courier, $data, $opts)
         // A late courier event must not undo a finished order.
         $locked = apply_filters('cstore_courier_webhook_locked_statuses', ['completed', 'refunded'], $courier);
 
-        if ($current !== $order_status && !in_array($current, $locked, true)) {
+        // Likewise a late "delivered" must not undo a returned or canceled order.
+        $late_delivered = $order_status === 'delivered' && in_array($current, ['returned', 'canceled'], true);
+
+        if ($current !== $order_status && !in_array($current, $locked, true) && !$late_delivered) {
             (new ComboStoreOrders())->update_order([
                 'id'     => $order_id,
                 'status' => $order_status,
@@ -404,3 +421,38 @@ function cstore_courier_webhook_handle($courier, $data, $opts)
     return $response;
 }
 
+
+
+/*
+ * Couriers sign webhooks with "Authorization: Bearer <webhook token>"
+ * (Steadfast always does). The JWT plugin reads every Bearer header as a
+ * sign-in token and answers 403 jwt_auth_invalid_token from rest_pre_dispatch
+ * (priority 10) before the route runs, so those webhooks never arrived.
+ * On couriers_webhook only, drop that JWT error: the handler checks the
+ * courier's own token (cstore_courier_webhook_authorized) and needs no user.
+ * Priority 10 runs before the JWT plugin (it loads after this plugin), so 11.
+ */
+add_filter('rest_pre_dispatch', function ($result, $server, $request) {
+    if (
+        is_wp_error($result)
+        && strpos((string) $result->get_error_code(), 'jwt_auth_') === 0
+        && untrailingslashit((string) $request->get_route()) === '/combo-store/v2/couriers_webhook'
+    ) {
+        return null;
+    }
+    return $result;
+}, 11, 3);
+
+
+/** Item name for a courier's parcel description: the name saved on the order
+    line (survives product edits/deletion), else the product title, else "Item". */
+function cstore_courier_item_name($order_item)
+{
+    $name = (string) ($order_item->product_name ?? '');
+    $product_id = (int) ($order_item->product_id ?? 0);
+    if (trim($name) === '' && $product_id) {
+        $name = get_the_title($product_id);
+    }
+    $name = trim(preg_replace('/\s+/', ' ', html_entity_decode(wp_strip_all_tags((string) $name), ENT_QUOTES, 'UTF-8')));
+    return $name !== '' ? $name : 'Item';
+}

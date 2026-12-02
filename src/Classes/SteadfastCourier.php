@@ -524,161 +524,22 @@ class SteadfastCourier
 
     function couriers_webhook_steadfast($data)
     {
-
-        $response = [];
-        $settings = get_option('combo_store_settings');
-
-
-        $couriers = $settings['couriers'] ?? [];
-        $webhook_auth_token = $couriers['steadfast']['webhook_auth_token'] ?? '';
-
-
-        $authorization = isset($data['authorization']) ? $data['authorization'] : '';
-
-
-        if ($webhook_auth_token != $authorization) {
-
-            $response['error'] = true;
-            $response['message'] = 'authorization failed';
-
-            return $response;
-        }
-
-
-        $notification_type = isset($data['notification_type']) ? $data['notification_type'] : '';
-        $consignment_id = isset($data['consignment_id']) ? $data['consignment_id'] : '';
-        $invoice = isset($data['invoice']) ? $data['invoice'] : '';
-        $status = isset($data['status']) ? $data['status'] : '';
-        $tracking_message = isset($data['tracking_message']) ? $data['tracking_message'] : '';
-        $updated_at = isset($data['updated_at']) ? $data['updated_at'] : '';
-        $cod_amount = isset($data['cod_amount']) ? $data['cod_amount'] : '';
-
-
-        if ($notification_type == 'delivery_status') {
-            $ComboStoreOrders = new ComboStoreOrders();
-
-
-            $prams = [
-                'order_id' => $invoice,
-                'status' => $status,
-                'consignment_id' => $consignment_id,
-                'latlng' => null,
-                'notes' => $tracking_message,
-            ];
-
-            $ComboStoreDeliveries = new ComboStoreDeliveries();
-            $ComboStoreDeliveries->insert_tracking($prams);
-
-            $response['tracking'] = true;
-
-            if ($status) {
-
-                $orderPrams = [
-                    'id' => $invoice,
-                    'status' => $status,
-                    'consignment_id' => $consignment_id,
-                    'notes' => $tracking_message,
-                ];
-
-
-
-                $ComboStoreOrders->update_order($orderPrams);
-                $response['order'] = true;
-
-                /* The delivery follows Steadfast too (functions-courier.php);
-                   that change is noted on the order with the message, so the
-                   note below is only for an update that left it as it was. */
-                $delivery_status = function_exists('cstore_courier_sync_delivery_status')
-                    ? cstore_courier_sync_delivery_status(
-                        'steadfast',
-                        cstore_courier_webhook_find_delivery('steadfast', (string) $invoice, (string) $consignment_id),
-                        $status,
-                        (string) $tracking_message,
-                        (string) $consignment_id
-                    )
-                    : '';
-                if ($delivery_status !== '') {
-                    $response['delivery_status'] = $delivery_status;
-                    $response['order_note'] = true;
-                }
-            }
-
-            if ($status && empty($response['delivery_status'])) {
-
-                /*
-                    Same note as the other couriers (cstore_courier_webhook_handle):
-                    "Steadfast: delivered - <message> (<consignment>)", in
-                    Steadfast's name. It used to be the bare tracking message,
-                    signed "Admin", and empty when Steadfast sent no message.
-                */
-                $note = 'Steadfast: ' . $status;
-                if ($tracking_message !== '') {
-                    $note .= ' - ' . $tracking_message;
-                }
-                if ($consignment_id !== '') {
-                    $note .= ' (' . $consignment_id . ')';
-                }
-                $orderNotePrams = [
-                    'order_id' => $invoice,
-                    'note' => sanitize_text_field($note),
-                    'author' => 'Steadfast',
-                ];
-
-                $ComboStoreOrders->add_order_note($orderNotePrams);
-                $response['order_note'] = true;
-            }
-        }
-        if ($notification_type == 'tracking_update') {
-
-            $prams = [
-                'order_id' => $invoice,
-                'status' => $status,
-                'consignment_id' => $consignment_id,
-                'latlng' => null,
-                'notes' => $tracking_message,
-            ];
-
-
-            error_log(wp_json_encode($prams));
-
-
-            $ComboStoreDeliveries = new ComboStoreDeliveries();
-            $ComboStoreDeliveries->insert_tracking($prams);
-
-            $response['tracking'] = true;
-        }
-        if ($notification_type == 'consignment_update') {
-
-
-
-            $prams = [
-                'order_id' => $invoice,
-                'status' => $status,
-                'consignment_id' => $consignment_id,
-                'latlng' => null,
-                'notes' => $tracking_message,
-            ];
-
-            $ComboStoreDeliveries = new ComboStoreDeliveries();
-            $ComboStoreDeliveries->insert_tracking($prams);
-
-            $response['tracking'] = true;
-        }
-        if ($notification_type == 'payment_request') {
-        }
-        if ($notification_type == 'pickup_request') {
-        }
-        if ($notification_type == 'return_request') {
-        }
-        if ($notification_type == 'cancel_request') {
-        }
-
-
-        return $response;
+        /*
+            Steadfast posts delivery_status (status + tracking_message) and
+            tracking_update (tracking_message only), with
+            "Authorization: Bearer <token>". The shared flow checks that token
+            (401 without it; no token set = webhooks off), only touches orders
+            that were sent with Steadfast, maps Steadfast's status onto order
+            and delivery statuses, and logs tracking + an order note.
+            invoice is the order id we sent (cstore_send_to_courier_steadfast).
+        */
+        return \cstore_courier_webhook_handle('steadfast', $data, [
+            'order_keys'       => ['invoice'],
+            'consignment_keys' => ['consignment_id'],
+            'status_keys'      => ['status'],
+            'message_keys'     => ['tracking_message'],
+        ]);
     }
-
-
-
 
 
 

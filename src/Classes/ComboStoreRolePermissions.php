@@ -87,7 +87,7 @@ class ComboStoreRolePermissions
     */
     const STAFF_ONLY_ROUTES = [
         'get_stats_all', 'get_orders_stats', 'get_chart_data', 'get_store_total_overviews',
-        'get_top_object_from_orders', 'get_top_customers', 'get_top_selling_products', 'get_top_referrers', 'get_top_locations', 'get_top_products_by_city', 'get_today_orders',
+        'get_top_object_from_orders', 'get_top_customers', 'get_top_selling_products', 'get_top_referrers', 'get_top_locations', 'get_today_orders',
         'get_low_stock_products', 'query_products_stocks', 'get_stocks_histories',
         'get_activities', 'delete_activities',
         'get_accounting_stats',
@@ -215,6 +215,7 @@ class ComboStoreRolePermissions
             /* Sell */
             'get_orders' => $ov, 'get_order' => $ov, 'get_today_orders' => $ov, 'get_orders_stats' => $ov, 'get_order_notes' => $ov,
             'check_mobile_fraud' => $ov,
+            'check_order_phone_fraud' => $oe,
             'get_trackings' => array_merge($ov, ['view:deliveries']),
             'get_stats_all' => array_merge($ov, $stats_any),
             'duplicate_order' => ['create:orders'],
@@ -268,7 +269,7 @@ class ComboStoreRolePermissions
             'get_stocks_histories' => ['view:stocks_history'],
             'get_top_customers' => ['view:top_customers'],
             'get_top_selling_products' => ['view:top_selling_products'],
-            'get_top_object_from_orders' => $stats_any, 'get_top_referrers' => $stats_any, 'get_top_locations' => $stats_any, 'get_top_products_by_city' => $stats_any, 'get_chart_data' => $stats_any, 'get_store_total_overviews' => $stats_any,
+            'get_top_object_from_orders' => $stats_any, 'get_top_referrers' => $stats_any, 'get_top_locations' => $stats_any, 'get_chart_data' => $stats_any, 'get_store_total_overviews' => $stats_any,
 
             /* Support */
             'get_support_stats' => ['view:support_overview'],

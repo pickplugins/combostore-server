@@ -80,9 +80,13 @@ class ComboStoreOrders
         $delivery_location = isset($params['delivery_location']) ? stripslashes_deep($params['delivery_location']) : [];
         $assign_to      = isset($params['assign_to']) ? stripslashes_deep($params['assign_to']) : [];
         $meta      = $this->order_meta_array(isset($params['meta']) ? stripslashes_deep($params['meta']) : []);
-        unset($meta['customer_ip']);
+        unset($meta['customer_ip'], $meta['phone_fraud']);
         if (!empty($context['customer_ip']) && is_array($context['customer_ip'])) {
             $meta['customer_ip'] = $context['customer_ip'];
+        }
+        /* The billing phone's delivery history at order time (ComboStoreRest::order_phone_fraud). */
+        if (!empty($context['phone_fraud']) && is_array($context['phone_fraud'])) {
+            $meta['phone_fraud'] = $context['phone_fraud'];
         }
         /* The site the shopper came from (storefront lib/orderReferrer.js): browser-supplied, so cleaned. */
         if (array_key_exists('referrer', $meta)) {
@@ -816,6 +820,54 @@ class ComboStoreOrders
             }
         }
 
+        /*
+            Orders that carry no phone check of their own (meta.phone_fraud) -
+            abandoned-checkout captures, which are never looked up, and orders
+            from before checks were saved - get the billing phone's saved check
+            as `saved_phone_fraud`: the newest cstore_phone_fraud_* user meta for
+            that number on any customer. Saved data only, no lookup; one query
+            for the page. Store staff only.
+        */
+        if (!$hide_private && $entries) {
+            $phone_keys = [];
+            foreach ($entries as $key => $entry) {
+                $order_meta = $this->order_meta_array($entry->meta ?? null);
+                if (!empty($order_meta['phone_fraud'])) {
+                    continue;
+                }
+                $digits = preg_replace('/\D+/', '', (string) ($entry->billing_phone ?: ($entry->shipping_phone ?? '')));
+                $digits = strlen($digits) > 10 ? substr($digits, -10) : $digits;
+                if ($digits !== '') {
+                    $phone_keys[$key] = 'cstore_phone_fraud_' . $digits;
+                }
+            }
+
+            if ($phone_keys) {
+                $unique = array_values(array_unique($phone_keys));
+                $rows = $wpdb->get_results($wpdb->prepare(
+                    "SELECT meta_key, meta_value FROM {$wpdb->usermeta} WHERE meta_key IN (" . implode(',', array_fill(0, count($unique), '%s')) . ")",
+                    $unique
+                ));
+
+                $newest = [];
+                foreach ($rows as $row) {
+                    $check = maybe_unserialize($row->meta_value);
+                    if (!is_array($check) || !isset($check['total_parcel'])) {
+                        continue;
+                    }
+                    if (!isset($newest[$row->meta_key]) || strcmp((string) ($check['checked_at'] ?? ''), (string) ($newest[$row->meta_key]['checked_at'] ?? '')) > 0) {
+                        $newest[$row->meta_key] = $check;
+                    }
+                }
+
+                foreach ($phone_keys as $key => $meta_key) {
+                    if (isset($newest[$meta_key])) {
+                        $entries[$key]->saved_phone_fraud = $newest[$meta_key];
+                    }
+                }
+            }
+        }
+
 
 
 
@@ -857,11 +909,11 @@ class ComboStoreOrders
 
         $order = $strip($order, self::PRIVATE_ORDER_FIELDS);
 
-        /* The address and browser the order was placed from are for store staff only. */
+        /* The address and browser the order was placed from, and the phone's fraud check, are for store staff only. */
         $meta = is_array($order) ? ($order['meta'] ?? null) : (is_object($order) ? ($order->meta ?? null) : null);
         if ($meta !== null && $meta !== '') {
             $meta = $this->order_meta_array($meta);
-            unset($meta['customer_ip']);
+            unset($meta['customer_ip'], $meta['phone_fraud']);
             $meta = $meta ? wp_json_encode($meta) : null;
             if (is_array($order)) $order['meta'] = $meta;
             else $order->meta = $meta;
@@ -1753,11 +1805,15 @@ class ComboStoreOrders
     {
         global $wpdb;
         $new = $this->order_meta_array($meta);
-        unset($new['customer_ip'], $new['referrer']);
+        unset($new['customer_ip'], $new['referrer'], $new['phone_fraud']);
 
         $stored = $this->order_meta_array($wpdb->get_var($wpdb->prepare("SELECT meta FROM {$wpdb->prefix}cstore_orders WHERE id = %d", absint($order_id))));
         if (!empty($stored['customer_ip'])) {
             $new['customer_ip'] = $stored['customer_ip'];
+        }
+        /* The phone check made when the order was placed. */
+        if (!empty($stored['phone_fraud'])) {
+            $new['phone_fraud'] = $stored['phone_fraud'];
         }
         /* Where the shopper came from is a record of the visit, not something an edit changes. */
         if (!empty($stored['referrer'])) {

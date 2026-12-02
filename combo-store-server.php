@@ -36,6 +36,17 @@ spl_autoload_register(function ($class) {
     if (is_file($file)) require_once $file;
 });
 
+/*
+ * Parsedown (product, variation and post descriptions in ComboStoreRest) comes
+ * from vendor/ when Composer installed it; the GitHub zipball has no vendor/, so
+ * the same release (erusev/parsedown 1.7.4, MIT) ships in includes/lib.
+ */
+spl_autoload_register(function ($class) {
+    if ($class !== 'Parsedown') return;
+    $file = __DIR__ . '/includes/lib/parsedown/Parsedown.php';
+    if (is_file($file)) require_once $file;
+});
+
 
 
 use ComboStore\Classes\ComboStoreCore;
@@ -108,6 +119,11 @@ if (class_exists('ComboStore\Classes\ComboStoreStoreManagers')) {
 /* Product deals and their waitlists (combo-store/v2/*deal_waitlist*). */
 if (class_exists('ComboStore\Classes\ComboStoreDeals')) {
     new ComboStore\Classes\ComboStoreDeals();
+}
+
+/* Form Maker submissions and entries (combo-store/v2/submit_form, *form_entr*). */
+if (class_exists('ComboStore\Classes\ComboStoreForms')) {
+    new ComboStore\Classes\ComboStoreForms();
 }
 
 /* Shipping classes and their per-method rates (combo-store/v2/*shipping_class*). */
