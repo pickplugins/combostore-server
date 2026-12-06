@@ -20,6 +20,121 @@ class ComboStoreDatabase
 
         /* The activity log's country column and indexes. */
         add_action('rest_api_init', array($this, 'maybe_upgrade_activities_schema'), 5);
+
+        /* Per-product subscriptions: missing tables and columns on older sites. */
+        add_action('rest_api_init', array($this, 'maybe_upgrade_subscriptions_schema'), 5);
+    }
+
+    const SUBSCRIPTIONS_SCHEMA_VERSION = 1;
+
+    /**
+     * cstore_subscriptions + cstore_subscriptions_meta, v1.
+     *
+     * The tables were only ever created with CREATE TABLE IF NOT EXISTS, so a
+     * site whose table predates per-product subscriptions (product_id,
+     * variation_id, interval_count, the amounts...) kept the old shape, and
+     * every insert ComboStoreSubscriptions::create_subscription made failed
+     * without a word: paid subscription orders never started a subscription.
+     *
+     * Creates either table when it is missing and adds any missing column to
+     * an existing one; ENUM columns missing a value the code writes are
+     * widened. Nothing is dropped or narrowed.
+     */
+    public function maybe_upgrade_subscriptions_schema()
+    {
+        if ((int) get_option('combo_store_subscriptions_schema', 0) >= self::SUBSCRIPTIONS_SCHEMA_VERSION) return;
+
+        global $wpdb;
+        $table = $wpdb->prefix . 'cstore_subscriptions';
+        $meta_table = $wpdb->prefix . 'cstore_subscriptions_meta';
+        $charset_collate = $wpdb->get_charset_collate();
+
+        if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $table)) !== $table) {
+            $ok = $wpdb->query("CREATE TABLE IF NOT EXISTS $table (
+                id int(100) NOT NULL AUTO_INCREMENT,
+                userid bigint(20) NOT NULL,
+                order_id bigint(20) NOT NULL,
+                product_id BIGINT DEFAULT NULL,
+                variation_id BIGINT DEFAULT NULL,
+                plan_id bigint(20) NOT NULL DEFAULT 0,
+                status ENUM('active', 'paused', 'canceled', 'expired') NOT NULL DEFAULT 'active',
+                start_date DATE NOT NULL,
+                end_date DATE DEFAULT NULL,
+                next_billing_date DATE DEFAULT NULL,
+                cancel_at_period_end BOOLEAN DEFAULT FALSE,
+                renewal_interval ENUM('day', 'week', 'month', 'year') NOT NULL DEFAULT 'month',
+                interval_count INT DEFAULT 1,
+                trial_start DATE DEFAULT NULL,
+                trial_end DATE DEFAULT NULL,
+                payment_method_id BIGINT DEFAULT NULL,
+                last_payment_date DATE DEFAULT NULL,
+                total_amount DECIMAL(10,2) DEFAULT NULL,
+                subtotal_amount DECIMAL(10,2) DEFAULT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                UNIQUE KEY id (id)
+            ) $charset_collate");
+            if ($ok === false) return;
+        } else {
+            /* Column => definition, for every column create_subscription writes or the code reads. */
+            $columns = [
+                'userid'               => "bigint(20) NOT NULL DEFAULT 0",
+                'order_id'             => "bigint(20) NOT NULL DEFAULT 0",
+                'product_id'           => "BIGINT DEFAULT NULL",
+                'variation_id'         => "BIGINT DEFAULT NULL",
+                'plan_id'              => "bigint(20) NOT NULL DEFAULT 0",
+                'status'               => "ENUM('active', 'paused', 'canceled', 'expired') NOT NULL DEFAULT 'active'",
+                'start_date'           => "DATE DEFAULT NULL",
+                'end_date'             => "DATE DEFAULT NULL",
+                'next_billing_date'    => "DATE DEFAULT NULL",
+                'cancel_at_period_end' => "BOOLEAN DEFAULT FALSE",
+                'renewal_interval'     => "ENUM('day', 'week', 'month', 'year') NOT NULL DEFAULT 'month'",
+                'interval_count'       => "INT DEFAULT 1",
+                'trial_start'          => "DATE DEFAULT NULL",
+                'trial_end'            => "DATE DEFAULT NULL",
+                'payment_method_id'    => "BIGINT DEFAULT NULL",
+                'last_payment_date'    => "DATE DEFAULT NULL",
+                'total_amount'         => "DECIMAL(10,2) DEFAULT NULL",
+                'subtotal_amount'      => "DECIMAL(10,2) DEFAULT NULL",
+                'created_at'           => "TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP",
+                'updated_at'           => "TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP",
+            ];
+
+            $existing = [];
+            foreach ((array) $wpdb->get_results("SHOW COLUMNS FROM $table", ARRAY_A) as $column) {
+                $existing[strtolower($column['Field'])] = strtolower((string) $column['Type']);
+            }
+
+            foreach ($columns as $name => $definition) {
+                if (!isset($existing[$name])) {
+                    if ($wpdb->query("ALTER TABLE $table ADD COLUMN $name $definition") === false) return;
+                    continue;
+                }
+
+                /* An older ENUM that lacks a value the code writes stores '' instead (or refuses, in strict mode). */
+                if (strpos($existing[$name], 'enum(') === 0 && preg_match_all("/'([^']+)'/", $definition, $wanted)) {
+                    foreach ($wanted[1] as $value) {
+                        if (strpos($existing[$name], "'" . strtolower($value) . "'") === false) {
+                            if ($wpdb->query("ALTER TABLE $table MODIFY COLUMN $name $definition") === false) return;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $meta_table)) !== $meta_table) {
+            $ok = $wpdb->query("CREATE TABLE IF NOT EXISTS $meta_table (
+                id int(100) NOT NULL AUTO_INCREMENT,
+                object_id bigint(20) NOT NULL,
+                meta_key VARCHAR(255) NOT NULL,
+                meta_value longtext NOT NULL,
+                UNIQUE KEY id (id)
+            ) $charset_collate");
+            if ($ok === false) return;
+        }
+
+        update_option('combo_store_subscriptions_schema', self::SUBSCRIPTIONS_SCHEMA_VERSION, false);
     }
 
     const ACTIVITIES_SCHEMA_VERSION = 1;

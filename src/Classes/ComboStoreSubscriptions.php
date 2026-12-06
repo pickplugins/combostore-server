@@ -121,8 +121,11 @@ class ComboStoreSubscriptions
         // $action_prams = array_merge($data, ["order_id" => $order_id, "email" => $userData->user_email, "name" => $userData->display_name]);
 
 
-        if ($wpdb->last_error) {
+        if ($wpdb->last_error || !$subscription_id) {
             $response['errors'] = true;
+            /* Said out loud: a failed insert used to vanish, leaving a paid order with no subscription. */
+            $response['message'] = $wpdb->last_error ?: 'The subscription row was not saved.';
+            error_log('[ComboStore] create_subscription failed for order ' . $order_id . ': ' . $response['message']);
             //do_action("combo_store_order_create_failed", $action_prams);
         } else {
 
@@ -403,7 +406,7 @@ if($by == 'order_id'){
     {
         global $wpdb;
         $order_id = absint($order_id);
-        $result = ['created' => [], 'renewed' => []];
+        $result = ['created' => [], 'renewed' => [], 'failed' => []];
         if (!$order_id) return $result;
 
         $order = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$wpdb->prefix}cstore_orders WHERE id = %d", $order_id), ARRAY_A);
@@ -480,6 +483,13 @@ if($by == 'order_id'){
                     'subtotal_amount'   => $amount,
                 ]);
 
+                if (empty($created['success'])) {
+                    $result['failed'][] = [
+                        'product' => (string) $item['product_name'],
+                        'message' => $created['message'] ?? 'unknown error',
+                    ];
+                }
+
                 if (!empty($created['success'])) {
                     $subscription_id = $created['subscription_id'];
                     /* What a renewal order re-creates: the line as it was bought. */
@@ -492,6 +502,28 @@ if($by == 'order_id'){
             }
         } finally {
             $wpdb->query($wpdb->prepare("SELECT RELEASE_LOCK(%s)", $lock));
+        }
+
+        /*
+            A subscription that could not be saved is noted on the order, once
+            per distinct error (fulfilment runs again on every order save), so
+            the store sees it and can save the order again once it is fixed.
+        */
+        if (!empty($result['failed'])) {
+            $message = implode('; ', array_map(function ($failure) {
+                return $failure['product'] . ': ' . $failure['message'];
+            }, $result['failed']));
+
+            if ($ComboStoreObjectMeta->get_meta('orders', $order_id, 'subscription_error') !== $message) {
+                $ComboStoreObjectMeta->update_meta('orders', $order_id, 'subscription_error', $message);
+                (new ComboStoreOrders())->add_order_note([
+                    'order_id' => $order_id,
+                    'note'     => 'Subscription could not be started - ' . $message . '. Save the order again after fixing it.',
+                    'author'   => 'Subscriptions',
+                ]);
+            }
+        } elseif (!empty($result['created'])) {
+            $ComboStoreObjectMeta->update_meta('orders', $order_id, 'subscription_error', '');
         }
 
         if (!empty($result['created'])) {
