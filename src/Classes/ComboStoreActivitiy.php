@@ -107,6 +107,9 @@ class ComboStoreActivitiy
         } else {
             $response['success'] = true;
             $response['id'] = $id;
+
+            /* Automation's storefront_event / popup_event triggers (ComboStoreAutomation). */
+            do_action('combo_store_activity_logged', $data, $id);
         }
 
         return $response;

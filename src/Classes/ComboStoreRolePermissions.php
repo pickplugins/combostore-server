@@ -51,7 +51,7 @@ class ComboStoreRolePermissions
 
     const PREFIX = 'cstore_';
     const ACTIONS = ['view', 'create', 'edit', 'delete'];
-    const CAPS_VERSION = 5;
+    const CAPS_VERSION = 10;
 
     /* Catalogue items added after the first seed, by CAPS_VERSION, as
        new item => the item whose list it summarises. When the version is
@@ -63,6 +63,21 @@ class ComboStoreRolePermissions
         3 => ['support_overview' => 'tickets'],
         4 => ['delivery_overview' => 'deliveries'],
         5 => ['accounts_overview' => 'expenses'],
+        /* Automation: store managers get it by default; run history follows workflows. */
+        6 => ['automations' => 'automations', 'automation_runs' => 'automations'],
+        /* AI Chats: store managers get it by default. */
+        7 => ['ai_chats' => 'ai_chats'],
+        /* Form Entries: store managers get it by default. */
+        8 => ['form_entries' => 'form_entries'],
+    ];
+    /* Existing items opened to another built-in role, by CAPS_VERSION, as
+       role => [items]. When the version is reached, once: that role gets its
+       defaults for those items. Other roles are left alone, so nothing an
+       administrator turned off for them comes back. */
+    const ROLE_ADDITIONS = [
+        9 => ['store_manager' => ['messages']],
+        /* The ticket handlers always let store managers in; now it can be managed. */
+        10 => ['store_manager' => ['tickets', 'support_overview']],
     ];
     const CAPS_VERSION_OPTION = 'combo_store_caps_version';
     const CUSTOM_ROLES_OPTION = 'combo_store_custom_roles';
@@ -142,8 +157,8 @@ class ComboStoreRolePermissions
                 'top_selling_products' => ['label' => 'Top Selling Products', 'nav' => 'top-selling-products', 'roles' => $sm, 'actions' => ['view']],
             ]],
             'support' => ['label' => 'Support', 'base' => 'support_agent', 'items' => [
-                'support_overview' => ['label' => 'Overview', 'nav' => 'support-overview', 'roles' => ['support_agent'], 'actions' => ['view']],
-                'tickets' => ['label' => 'Tickets', 'nav' => 'tickets', 'roles' => ['support_agent'], 'actions' => $all],
+                'support_overview' => ['label' => 'Overview', 'nav' => 'support-overview', 'roles' => ['support_agent', 'store_manager'], 'actions' => ['view']],
+                'tickets' => ['label' => 'Tickets', 'nav' => 'tickets', 'roles' => ['support_agent', 'store_manager'], 'actions' => $all],
             ]],
             'affiliates-group' => ['label' => 'Affiliates Dashboard', 'base' => 'store_manager', 'items' => [
                 'affiliate_overview' => ['label' => 'Overview', 'nav' => 'affiliates-dashboard', 'roles' => $aff, 'actions' => ['view']],
@@ -155,7 +170,20 @@ class ComboStoreRolePermissions
                 'calls' => ['label' => 'Calls', 'nav' => 'calls', 'roles' => ['store_manager', 'support_agent'], 'actions' => ['view', 'create']],
             ]],
             'messages' => ['label' => 'Messages', 'base' => 'support_agent', 'items' => [
-                'messages' => ['label' => 'Messages', 'nav' => 'messages', 'roles' => ['support_agent'], 'actions' => ['view', 'create', 'edit']],
+                'messages' => ['label' => 'Messages', 'nav' => 'messages', 'roles' => ['support_agent', 'store_manager'], 'actions' => ['view', 'create', 'edit']],
+            ]],
+            /* ComboStoreAutomation: edit also covers turning a workflow on / off and Run now. */
+            'automation' => ['label' => 'Automation', 'base' => 'store_manager', 'items' => [
+                'automations'     => ['label' => 'Workflows', 'nav' => 'automations', 'roles' => $sm, 'actions' => $all],
+                'automation_runs' => ['label' => 'Run History', 'nav' => 'automation-runs', 'roles' => $sm, 'actions' => ['view', 'delete']],
+            ]],
+            /* ComboStoreForms: Form Maker submissions. view also covers file downloads and CSV export; edit = mark read / unread. */
+            'form_entries' => ['label' => 'Form Entries', 'base' => 'store_manager', 'items' => [
+                'form_entries' => ['label' => 'Form Entries', 'nav' => 'form-entries', 'roles' => $sm, 'actions' => ['view', 'edit', 'delete']],
+            ]],
+            /* ComboStoreAiChats: storefront AI chat history. edit = mark read / unread. */
+            'ai_chats' => ['label' => 'AI Chats', 'base' => 'store_manager', 'items' => [
+                'ai_chats' => ['label' => 'AI Chats', 'nav' => 'ai-chats', 'roles' => $sm, 'actions' => ['view', 'edit', 'delete']],
             ]],
         ];
     }
@@ -301,6 +329,24 @@ class ComboStoreRolePermissions
             'inbox_send' => ['create:messages'],
             'inbox_assign' => ['edit:messages'], 'inbox_link_phone' => ['edit:messages'],
             'inbox_mark_read' => ['edit:messages'], 'inbox_set_status' => ['edit:messages'],
+
+            /* Automation (save_automation: create / edit by id, in caps_for) */
+            'get_automations' => ['view:automations', 'view:automation_runs'],
+            'get_automation' => ['view:automations'], 'get_automation_meta' => ['view:automations'],
+            'set_automation_status' => ['edit:automations'], 'run_automation' => ['edit:automations'],
+            'delete_automation' => ['delete:automations'],
+            'get_automation_runs' => ['view:automation_runs', 'view:automations'],
+            'get_automation_run' => ['view:automation_runs', 'view:automations'],
+            'delete_automation_runs' => ['delete:automation_runs'],
+
+            /* AI Chats */
+            'get_ai_chats' => ['view:ai_chats'], 'get_ai_chat' => ['view:ai_chats'],
+            'update_ai_chats' => ['edit:ai_chats'], 'delete_ai_chats' => ['delete:ai_chats'],
+
+            /* Form Entries (submit_form stays public) */
+            'get_form_entries' => ['view:form_entries'], 'get_form_entry' => ['view:form_entries'],
+            'get_form_file' => ['view:form_entries'], 'export_form_entries' => ['view:form_entries'],
+            'update_form_entries' => ['edit:form_entries'], 'delete_form_entries' => ['delete:form_entries'],
         ];
     }
 
@@ -323,6 +369,11 @@ class ComboStoreRolePermissions
             return array_map(function ($i) use ($term_actions, $name) {
                 return self::cap($term_actions[$name], $i);
             }, $items);
+        }
+
+        if ($name === 'save_automation') {
+            $id = absint($request['id'] ?? 0);
+            return [self::cap($id ? 'edit' : 'create', 'automations')];
         }
 
         if ($name === 'save_shipping_class') {
@@ -430,6 +481,22 @@ class ComboStoreRolePermissions
                 foreach (self::default_caps($role_name, $legacy) as $cap) {
                     foreach (array_keys($items) as $item) {
                         if (preg_match('/^' . self::PREFIX . '(view|create|edit|delete)_' . preg_quote($item, '/') . '$/', $cap)) $role->add_cap($cap);
+                    }
+                }
+            }
+        }
+
+        /* Items opened to one more role: that role's defaults for them, once. */
+        if ($done >= 1) {
+            foreach (self::ROLE_ADDITIONS as $version => $by_role) {
+                if ($done >= $version) continue;
+                foreach ($by_role as $role_name => $items) {
+                    $role = get_role($role_name);
+                    if (!$role) continue;
+                    foreach (self::default_caps($role_name, $legacy) as $cap) {
+                        foreach ($items as $item) {
+                            if (preg_match('/^' . self::PREFIX . '(view|create|edit|delete)_' . preg_quote($item, '/') . '$/', $cap)) $role->add_cap($cap);
+                        }
                     }
                 }
             }

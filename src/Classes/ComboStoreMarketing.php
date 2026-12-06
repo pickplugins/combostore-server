@@ -2598,7 +2598,11 @@ class ComboStoreMarketing
             /* Without confirmation, a newly subscribed email is welcomed straight away. */
             if (!$optin && $email && (!$known || $known->email_status !== 'subscribed')) {
                 $now_subscribed = $wpdb->get_var($wpdb->prepare("SELECT email_status FROM {$t['contacts']} WHERE id = %d AND email = %s", $contact_id, $email));
-                if ($now_subscribed === 'subscribed') $this->trigger_automation('welcome', $contact_id);
+                if ($now_subscribed === 'subscribed') {
+                    $this->trigger_automation('welcome', $contact_id);
+                    /* Automation's contact_subscribed trigger; a double opt-in fires combo_store_marketing_contact_confirmed instead. */
+                    do_action('combo_store_marketing_contact_subscribed', $contact_id);
+                }
             }
             $this->respond($thanks);
         }

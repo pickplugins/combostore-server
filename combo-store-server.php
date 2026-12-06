@@ -3,7 +3,7 @@
 Plugin Name: Combo Store - Server
 Plugin URI: http://pickplugins.com/items/woocommerce-product-slider-for-wordpress/
 Description: combo-store
-Version: 1.0.10
+Version: 1.0.11
 Author: PickPlugins
 Text Domain: combostore-server
 Author URI: http://pickplugins.com
@@ -18,7 +18,7 @@ define('combo_store_plugin_url', plugins_url('/', __FILE__));
 define('combo_store_plugin_dir', plugin_dir_path(__FILE__));
 define('combo_store_plugin_file', __FILE__);
 define('combo_store_plugin_name', 'Combo Store');
-define('combo_store_plugin_version', '1.0.10');
+define('combo_store_plugin_version', '1.0.11');
 // define('JWT_AUTH_SECRET_KEY', '');
 
 if (file_exists(__DIR__ . '/vendor/autoload.php')) {
@@ -124,6 +124,21 @@ if (class_exists('ComboStore\Classes\ComboStoreDeals')) {
 /* Form Maker submissions and entries (combo-store/v2/submit_form, *form_entr*). */
 if (class_exists('ComboStore\Classes\ComboStoreForms')) {
     new ComboStore\Classes\ComboStoreForms();
+}
+
+/* Blog post slugs in English letters only, however the post is saved. */
+if (class_exists('ComboStore\Classes\ComboStoreEnglishSlugs')) {
+    new ComboStore\Classes\ComboStoreEnglishSlugs();
+}
+
+/* Storefront AI chat history (combo-store/v2/save_ai_chat, *ai_chat*). */
+if (class_exists('ComboStore\Classes\ComboStoreAiChats')) {
+    new ComboStore\Classes\ComboStoreAiChats();
+}
+
+/* Automation: n8n-style workflows - triggers, AI / post / order / contact steps, run queue (combo-store/v2/*automation*). */
+if (class_exists('ComboStore\Classes\ComboStoreAutomation')) {
+    new ComboStore\Classes\ComboStoreAutomation();
 }
 
 /* Shipping classes and their per-method rates (combo-store/v2/*shipping_class*). */
@@ -261,9 +276,9 @@ function combo_store_activation()
     // if (!wp_next_scheduled('run_update_product_description')) {
     //     wp_schedule_event(time(), '30minute', 'run_update_product_description');
     // }
-    // if (!wp_next_scheduled('run_update_blog_description')) {
-    //     wp_schedule_event(time(), '15minute', 'run_update_blog_description');
-    // }
+    if (!wp_next_scheduled('run_update_blog_description')) {
+        wp_schedule_event(time(), '15minute', 'run_update_blog_description');
+    }
     // if (!wp_next_scheduled('run_update_blog_slug')) {
     //     wp_schedule_event(time(), '15minute', 'run_update_blog_slug');
     // }

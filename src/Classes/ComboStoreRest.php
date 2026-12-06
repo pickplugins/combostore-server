@@ -4277,6 +4277,40 @@ class ComboStoreRest
         }
 
         /*
+            keyword (the list's search box): the delivery number ("45" or
+            "#45"), its order number, tracking code, consignment id or courier;
+            the order's customer details (ComboStoreOrders::keyword_where -
+            billing/shipping name, phone, email, address, the customer's
+            account); or the customer's or rider's account (ComboStoreUserSearch).
+            Applied before the status counts so they match the search.
+        */
+        $keyword = isset($request['keyword']) ? trim(sanitize_text_field((string) $request['keyword'])) : '';
+        if ($keyword !== '') {
+            $keyword = substr($keyword, 0, 100);
+            $like    = '%' . $wpdb->esc_like($keyword) . '%';
+            $or = [
+                $wpdb->prepare('tracking_code LIKE %s', $like),
+                $wpdb->prepare('consignment_id LIKE %s', $like),
+                $wpdb->prepare('courier LIKE %s', $like),
+            ];
+            if (preg_match('/^#?(\d+)$/', $keyword, $m)) {
+                $or[] = $wpdb->prepare('id = %d', (int) $m[1]);
+                $or[] = $wpdb->prepare('order_id = %d', (int) $m[1]);
+            }
+            $order_where = ComboStoreOrders::keyword_where($keyword);
+            if ($order_where !== '') {
+                $or[] = "order_id IN (SELECT id FROM {$prefix}cstore_orders WHERE $order_where)";
+            }
+            $user_where = ComboStoreUserSearch::where_clause($keyword);
+            if ($user_where !== '') {
+                $or[] = "(customer_id > 0 AND customer_id IN (SELECT ID FROM {$wpdb->users} WHERE $user_where))";
+                $or[] = "(rider_id > 0 AND rider_id IN (SELECT ID FROM {$wpdb->users} WHERE $user_where))";
+            }
+            /* Already prepared, so it joins $where without parameters. */
+            $where .= ' AND (' . implode(' OR ', $or) . ')';
+        }
+
+        /*
             Counts per status within the scope above (who, the rider filter and dates),
             before the status filter, so the page can show how many each option has.
         */
@@ -5780,6 +5814,9 @@ class ComboStoreRest
                         "content" => isset($postData->post_content) ? $postData->post_content : null,
                         "excerpt" => isset($postData->post_excerpt) ? $postData->post_excerpt : null,
                         "status" => isset($postData->post_status) ? $postData->post_status : null,
+                        /* Site-local time (Settings > General timezone), "Y-m-d H:i:s". */
+                        "date" => isset($postData->post_date) ? $postData->post_date : null,
+                        "modified" => isset($postData->post_modified) ? $postData->post_modified : null,
                         "post_thumbnail" => !empty($post_thumbnail) ? $post_thumbnail : [],
 
                         "post_thumbnail_url" => $post_thumbnail_url,
@@ -13864,6 +13901,16 @@ class ComboStoreRest
             }
         }
 
+        /*
+            A customer's order is always in the store currency. The body's
+            `currency` is not trusted: gateways charge the order total in the
+            order's currency, so a body naming a cheaper currency would be
+            charged the same figure in it. Staff may still set one by hand.
+        */
+        if (!$is_staff || empty($body_arr['currency'])) {
+            $body_arr['currency'] = ComboStoreOrders::store_currency_code();
+        }
+
         $order_response = $ComboStoreOrders->create_order($body_arr, $order_context);
         $order_id = isset($order_response['order_id']) ? $order_response['order_id'] : 0;
 
@@ -20730,9 +20777,7 @@ class ComboStoreRest
         if ($role) {
             $query_args['role'] = $role;
         }
-        if ($search) {
-            $query_args['search'] = '*' . $search . '*';
-        }
+        /* Name, phone, billing details, address, username or email: ComboStoreUserSearch. */
         if ($number) {
             $query_args['number'] = $number;
         }
@@ -20754,7 +20799,7 @@ class ComboStoreRest
         $responses = [];
         // $terms = get_users($query_args);
 
-        $user_search = new WP_User_Query($query_args);
+        $user_search = ComboStoreUserSearch::query($query_args, $search);
         $users = $user_search->get_results();
 
         if ($users) :
@@ -22529,8 +22574,43 @@ class ComboStoreRest
 
 
 
-        if (!empty($keyword)) {
-            $query_args['s'] = $keyword;
+        /*
+            The list's search box, like the Customers and Orders search: the
+            ticket number ("87" or "#87"), title, message or a reply's text,
+            the customer who opened it (their account: name, phone, email,
+            address - ComboStoreUserSearch) and, for staff, the assigned agent.
+            WordPress's own `s` only looked at the title and message.
+        */
+        $search_filter = null;
+        $keyword = trim($keyword);
+        if ($keyword !== '') {
+            $search_filter = function ($where, $query) use ($keyword, $isAdmin) {
+                global $wpdb;
+
+                $keyword = substr($keyword, 0, 100);
+                $like    = '%' . $wpdb->esc_like($keyword) . '%';
+
+                $or = [
+                    $wpdb->prepare("{$wpdb->posts}.post_title LIKE %s", $like),
+                    $wpdb->prepare("{$wpdb->posts}.post_content LIKE %s", $like),
+                    $wpdb->prepare("{$wpdb->posts}.ID IN (SELECT comment_post_ID FROM {$wpdb->comments} WHERE comment_content LIKE %s)", $like),
+                ];
+                if (preg_match('/^#?(\d+)$/', $keyword, $m)) {
+                    $or[] = $wpdb->prepare("{$wpdb->posts}.ID = %d", (int) $m[1]);
+                }
+
+                $user_where = ComboStoreUserSearch::where_clause($keyword);
+                if ($user_where !== '') {
+                    $or[] = "({$wpdb->posts}.post_author > 0 AND {$wpdb->posts}.post_author IN (SELECT ID FROM {$wpdb->users} WHERE $user_where))";
+                    if ($isAdmin) {
+                        $or[] = "{$wpdb->posts}.ID IN (SELECT post_id FROM {$wpdb->postmeta} WHERE meta_key = 'cstore_assigned_to'
+                            AND meta_value IN (SELECT ID FROM {$wpdb->users} WHERE $user_where))";
+                    }
+                }
+
+                return $where . ' AND (' . implode(' OR ', $or) . ')';
+            };
+            add_filter('posts_where', $search_filter, 10, 2);
         }
 
 
@@ -22557,6 +22637,10 @@ class ComboStoreRest
 
 
         $wp_query = new WP_Query($query_args);
+        /* The constructor runs the query, so the search filter can go right after. */
+        if ($search_filter) {
+            remove_filter('posts_where', $search_filter, 10);
+        }
 
 
         $entries = [];

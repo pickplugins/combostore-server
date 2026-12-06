@@ -30,7 +30,7 @@ use Firebase\JWT\Key;
  *    retries and echoes of our own replies never duplicate.
  *
  * Access (like Tickets): administrators see and do everything; support agents
- * see unassigned conversations and their own, may take an unassigned one (a
+ * and store managers (Roles & Permissions item messages) see unassigned conversations and their own, may take an unassigned one (a
  * reply takes it) or hand back their own. Routes are POST with a Bearer JWT.
  */
 class ComboStoreInbox
@@ -38,7 +38,7 @@ class ComboStoreInbox
     const OPTION = 'combo_store_inbox';
     const SCHEMA_VERSION = 1;
     const SCHEMA_OPTION = 'combo_store_inbox_schema';
-    const ROLES = ['administrator', 'support_agent'];
+    const ROLES = ['administrator', 'support_agent', 'store_manager'];
     const ADMIN_ROLES = ['administrator'];
     const CHANNELS = ['whatsapp', 'messenger'];
     const WINDOW_HOURS = 24;
@@ -791,7 +791,7 @@ class ComboStoreInbox
         }
         if ($to) {
             $u = get_user_by('id', $to);
-            if (!$u || !array_intersect(self::ROLES, (array) $u->roles)) return $this->fail('Choose an administrator or support agent.');
+            if (!$u || !array_intersect(self::ROLES, (array) $u->roles)) return $this->fail('Choose an administrator, store manager or support agent.');
         }
         $wpdb->update($this->t('conversations'), ['assigned_to' => $to ?: null, 'assigned_at' => $to ? $this->now() : null], ['id' => (int) $c->id]);
         $this->respond(['status' => 'success', 'assigned_to' => $to ?: null, 'assigned_name' => $this->user_name($to)]);

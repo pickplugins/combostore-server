@@ -1,0 +1,2099 @@
+<?php
+
+namespace ComboStore\Classes;
+
+if (!defined('ABSPATH')) exit();
+
+use WP_Error;
+use WP_Query;
+use Exception;
+use Firebase\JWT\JWT;
+use Firebase\JWT\Key;
+
+/**
+ * Automation: small n8n-style workflows for the store (Dashboard > Automation).
+ *
+ * A workflow is one trigger and a list of steps that run in order. Each step
+ * reads the trigger's data and earlier steps' output through {{tags}}
+ * ({{trigger.order.billing_name}}, {{steps.s2.text}}, {{site.name}}) and adds
+ * its own output under steps.<step id>.
+ *
+ * Triggers listen on hooks the rest of the plugin already fires (orders,
+ * Form Maker forms, the storefront activity log - which carries the popup
+ * element's popupOpen / popupClose events -, marketing sign-ups, low stock,
+ * published posts, deliveries), on a schedule, on an incoming webhook or by
+ * hand. A trigger never runs steps inside the request that fired it: it
+ * queues a run (cstore_automation_runs) and WP-Cron works the queue, so a
+ * checkout is never held up by an AI call. "Run now" in the dashboard runs
+ * one synchronously, to test it.
+ *
+ * Steps: ai_text, ai_image, find_posts, create_post, update_post,
+ * set_thumbnail, product_seo, assign_order, update_order, add_contact,
+ * send_email, http_request, condition, delay. A condition that fails stops
+ * the run as "filtered"; a delay parks it as "waiting" until resume_at.
+ *
+ * AI keys come from Settings > API Keys (option combo_store_settings,
+ * apiKeys.anthropic / gemini / openai / pollinations) and are only used here,
+ * on the server.
+ *
+ * Routes (POST combo-store/v2, administrators and store managers - per
+ * Roles & Permissions capability - unless noted):
+ *   get_automations, get_automation, save_automation, delete_automation,
+ *   set_automation_status, run_automation, get_automation_runs,
+ *   get_automation_run, delete_automation_runs, get_automation_meta,
+ *   automation_webhook (public, GET or POST, ?key= the workflow's secret).
+ */
+class ComboStoreAutomation
+{
+    const SCHEMA_VERSION = 1;
+    /* Who may use the staff routes. Settings > Roles & Permissions narrows this
+       per action (cstore_{view|create|edit|delete}_automations and
+       cstore_{view|delete}_automation_runs, checked by ComboStoreRolePermissions'
+       gate before the handler runs); a custom role acts as store_manager there. */
+    const ADMIN_ROLES = ['administrator', 'store_manager'];
+
+    const TRIGGERS = [
+        'manual', 'schedule', 'webhook',
+        'order_created', 'order_status_changed', 'order_updated',
+        'form_submitted', 'storefront_event', 'popup_event',
+        'contact_subscribed', 'low_stock', 'post_published', 'delivery_status_changed',
+    ];
+
+    const STEPS = [
+        'ai_text', 'ai_image', 'find_posts', 'create_post', 'update_post', 'set_thumbnail',
+        'product_seo', 'assign_order', 'update_order', 'add_contact', 'send_email',
+        'http_request', 'condition', 'delay',
+    ];
+
+    /* Triggers that a visitor can fire, so they get a per-hour cap by default. */
+    const PUBLIC_TRIGGERS = ['storefront_event', 'popup_event', 'form_submitted', 'webhook', 'contact_subscribed'];
+    const DEFAULT_MAX_PER_HOUR = 200;
+
+    const MAX_STEPS = 30;
+    /* A workflow's steps may trigger workflows (a published post...), this deep. */
+    const MAX_DEPTH = 2;
+    /* Runs one cron tick works through, and for how long. */
+    const TICK_RUNS = 20;
+    const TICK_SECONDS = 50;
+    const KEEP_RUNS_DAYS = 30;
+
+    const ANTHROPIC_DEFAULT_MODEL = 'claude-opus-5-5';
+    const ANTHROPIC_VERSION = '2026-10-21';
+    /* Used when neither the step nor Settings names a Gemini model: 3.8 Flash (free tier), as in Settings and app/api/ai/chat. */
+    const GEMINI_DEFAULT_MODEL = 'gemini-3.8-flash';
+    const GEMINI_IMAGE_DEFAULT_MODEL = 'gemini-nano-banana-2.1';
+    const OPENAI_DEFAULT_MODEL = 'gpt-4.1-mini';
+
+    /* The run being executed, so hooks its steps fire know how deep they are. */
+    private static $depth = 0;
+    private static $current_automation = 0;
+
+    public function __construct()
+    {
+        add_action('rest_api_init', array($this, 'maybe_upgrade_schema'), 5);
+        add_action('rest_api_init', array($this, 'register_routes'));
+
+        add_filter('cron_schedules', array($this, 'cron_schedules'));
+        add_action('init', array($this, 'schedule_tick'));
+        add_action('cstore_automation_tick', array($this, 'tick'));
+        add_action('cstore_automation_process', array($this, 'process_queue'));
+
+        /* Triggers. Each handler returns at once when no active workflow uses it. */
+        add_action('combo_store_order_created', array($this, 'on_order_created'), 20);
+        add_action('combo_store_order_updated', array($this, 'on_order_updated'), 20);
+        add_action('combo_store_form_submitted', array($this, 'on_form_submitted'), 20, 4);
+        add_action('combo_store_activity_logged', array($this, 'on_activity'), 20, 2);
+        add_action('combo_store_marketing_contact_confirmed', array($this, 'on_contact_subscribed'), 20);
+        add_action('combo_store_marketing_contact_subscribed', array($this, 'on_contact_subscribed'), 20);
+        add_action('combo_store_low_stock', array($this, 'on_low_stock'), 20);
+        add_action('transition_post_status', array($this, 'on_post_status'), 20, 3);
+        add_action('cstore_delivery_status_changed', array($this, 'on_delivery_status'), 20, 3);
+    }
+
+    public function register_routes()
+    {
+        foreach ([
+            'get_automations', 'get_automation', 'save_automation', 'delete_automation', 'set_automation_status',
+            'run_automation', 'get_automation_runs', 'get_automation_run', 'delete_automation_runs', 'get_automation_meta',
+        ] as $route) {
+            register_rest_route('combo-store/v2', '/' . $route, array(
+                'methods'  => 'POST',
+                'callback' => array($this, $route),
+                'permission_callback' => '__return_true',
+            ));
+        }
+        register_rest_route('combo-store/v2', '/automation_webhook', array(
+            'methods'  => ['GET', 'POST'],
+            'callback' => array($this, 'automation_webhook'),
+            'permission_callback' => '__return_true',
+        ));
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* Schema                                                            */
+    /* ---------------------------------------------------------------- */
+
+    private function tables()
+    {
+        global $wpdb;
+        return [
+            'automations' => $wpdb->prefix . 'cstore_automations',
+            'runs'        => $wpdb->prefix . 'cstore_automation_runs',
+        ];
+    }
+
+    public function maybe_upgrade_schema()
+    {
+        if ((int) get_option('combo_store_automation_schema', 0) >= self::SCHEMA_VERSION) return;
+
+        global $wpdb;
+        $t = $this->tables();
+        $charset_collate = $wpdb->get_charset_collate();
+        require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+
+        dbDelta("CREATE TABLE {$t['automations']} (
+            id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+            name varchar(190) NOT NULL DEFAULT '',
+            description text NULL,
+            status varchar(20) NOT NULL DEFAULT 'paused',
+            trigger_type varchar(64) NOT NULL DEFAULT 'manual',
+            trigger_config longtext NULL,
+            steps longtext NULL,
+            webhook_key varchar(64) NOT NULL DEFAULT '',
+            runs_count bigint(20) unsigned NOT NULL DEFAULT 0,
+            failed_count bigint(20) unsigned NOT NULL DEFAULT 0,
+            last_run_at datetime NULL,
+            next_run_at datetime NULL,
+            created_by bigint(20) unsigned NOT NULL DEFAULT 0,
+            created_at datetime NOT NULL,
+            updated_at datetime NOT NULL,
+            PRIMARY KEY  (id),
+            KEY status (status),
+            KEY trigger_type (trigger_type),
+            KEY next_run_at (next_run_at)
+        ) $charset_collate;");
+
+        dbDelta("CREATE TABLE {$t['runs']} (
+            id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+            automation_id bigint(20) unsigned NOT NULL DEFAULT 0,
+            status varchar(20) NOT NULL DEFAULT 'queued',
+            trigger_type varchar(64) NOT NULL DEFAULT '',
+            context longtext NULL,
+            log longtext NULL,
+            step_index int(11) NOT NULL DEFAULT 0,
+            depth tinyint(3) unsigned NOT NULL DEFAULT 0,
+            error text NULL,
+            resume_at datetime NULL,
+            created_at datetime NOT NULL,
+            started_at datetime NULL,
+            finished_at datetime NULL,
+            PRIMARY KEY  (id),
+            KEY automation_id (automation_id),
+            KEY status (status),
+            KEY resume_at (resume_at),
+            KEY created_at (created_at)
+        ) $charset_collate;");
+
+        if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $t['runs'])) !== $t['runs']) return;
+        update_option('combo_store_automation_schema', self::SCHEMA_VERSION, false);
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* Helpers                                                           */
+    /* ---------------------------------------------------------------- */
+
+    private function now()
+    {
+        return current_time('mysql');
+    }
+
+    private function body($request)
+    {
+        $body = json_decode($request->get_body(), true);
+        return is_array($body) ? $body : [];
+    }
+
+    private function fail($code, $message, $status = 400)
+    {
+        return new WP_Error($code, $message, ['status' => $status]);
+    }
+
+    private function token_user($request)
+    {
+        $token = (string) $request->get_header('Authorization');
+        if ($token === '' || !defined('JWT_AUTH_SECRET_KEY')) return null;
+        try {
+            $decoded = JWT::decode(str_replace('Bearer ', '', $token), new Key(JWT_AUTH_SECRET_KEY, 'HS256'));
+        } catch (Exception $e) {
+            return null;
+        }
+        $user_id = $decoded->sub ?? $decoded->user_id ?? $decoded->data->user->id ?? null;
+        $user = $user_id ? get_user_by('id', $user_id) : null;
+        return $user ?: null;
+    }
+
+    private function admin($request)
+    {
+        $user = $this->token_user($request);
+        if (!$user) return $this->fail('invalid_token', 'Invalid or expired token', 401);
+        if (!array_intersect(self::ADMIN_ROLES, (array) $user->roles)) {
+            return $this->fail('forbidden', 'Only administrators and store managers can manage automations', 403);
+        }
+        return $user;
+    }
+
+    private static function json($value)
+    {
+        $json = wp_json_encode($value);
+        return $json === false ? '' : $json;
+    }
+
+    private static function decode($value, $default = [])
+    {
+        $data = is_string($value) ? json_decode($value, true) : null;
+        return is_array($data) ? $data : $default;
+    }
+
+    private function settings()
+    {
+        $settings = get_option('combo_store_settings', []);
+        return is_array($settings) ? $settings : [];
+    }
+
+    private function api_key($provider)
+    {
+        $entry = $this->settings()['apiKeys'][$provider] ?? [];
+        return [
+            'key'        => is_array($entry) ? trim((string) ($entry['key'] ?? '')) : '',
+            'model'      => is_array($entry) ? trim((string) ($entry['model'] ?? '')) : '',
+            'imageModel' => is_array($entry) ? trim((string) ($entry['imageModel'] ?? '')) : '',
+        ];
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* Shape and sanitize                                                */
+    /* ---------------------------------------------------------------- */
+
+    private function shape($row, $with_steps = true)
+    {
+        if (!$row) return null;
+        $out = [
+            'id'             => (int) $row->id,
+            'name'           => (string) $row->name,
+            'description'    => (string) $row->description,
+            'status'         => (string) $row->status,
+            'trigger'        => ['type' => (string) $row->trigger_type, 'config' => self::decode($row->trigger_config)],
+            'runs_count'     => (int) $row->runs_count,
+            'failed_count'   => (int) $row->failed_count,
+            'last_run_at'    => $row->last_run_at,
+            'next_run_at'    => $row->next_run_at,
+            'created_at'     => $row->created_at,
+            'updated_at'     => $row->updated_at,
+            'webhook_url'    => $row->trigger_type === 'webhook' && $row->webhook_key
+                ? add_query_arg('key', $row->webhook_key, rest_url('combo-store/v2/automation_webhook'))
+                : '',
+        ];
+        $steps = self::decode($row->steps);
+        $out['step_count'] = count($steps);
+        $out['step_types'] = array_values(array_map(function ($s) {
+            return (string) ($s['type'] ?? '');
+        }, $steps));
+        if ($with_steps) $out['steps'] = $steps;
+        return $out;
+    }
+
+    /** Config values are kept as given (strings, numbers, bools, string lists), size-capped. */
+    private function clean_config($config, $depth = 0)
+    {
+        if (!is_array($config) || $depth > 3) return [];
+        $out = [];
+        foreach ($config as $key => $value) {
+            $key = is_int($key) ? $key : preg_replace('/[^a-zA-Z0-9_\-]/', '', (string) $key);
+            if ($key === '') continue;
+            if (is_array($value)) {
+                $out[$key] = $this->clean_config($value, $depth + 1);
+            } elseif (is_bool($value) || is_int($value) || is_float($value)) {
+                $out[$key] = $value;
+            } elseif ($value === null) {
+                $out[$key] = '';
+            } else {
+                $out[$key] = mb_substr(str_replace("\0", '', (string) $value), 0, 20000);
+            }
+        }
+        return $out;
+    }
+
+    private function clean_steps($steps)
+    {
+        $out = [];
+        $ids = [];
+        foreach (array_slice(is_array($steps) ? $steps : [], 0, self::MAX_STEPS) as $i => $step) {
+            if (!is_array($step)) continue;
+            $type = (string) ($step['type'] ?? '');
+            if (!in_array($type, self::STEPS, true)) continue;
+            $id = preg_replace('/[^a-zA-Z0-9_]/', '', (string) ($step['id'] ?? ''));
+            if ($id === '' || isset($ids[$id])) $id = 's' . ($i + 1) . '_' . wp_generate_password(4, false, false);
+            $ids[$id] = true;
+            $out[] = [
+                'id'       => $id,
+                'type'     => $type,
+                'name'     => mb_substr(sanitize_text_field((string) ($step['name'] ?? '')), 0, 120),
+                'disabled' => !empty($step['disabled']),
+                'continue_on_error' => !empty($step['continue_on_error']),
+                'config'   => $this->clean_config($step['config'] ?? []),
+            ];
+        }
+        return $out;
+    }
+
+    /** Active workflows' trigger types, kept in an option so a hook can skip the database. */
+    private function refresh_trigger_index()
+    {
+        global $wpdb;
+        $t = $this->tables();
+        $types = $wpdb->get_col("SELECT DISTINCT trigger_type FROM {$t['automations']} WHERE status = 'active'");
+        update_option('combo_store_automation_triggers', array_values(array_map('strval', (array) $types)), true);
+    }
+
+    private function trigger_in_use($type)
+    {
+        $types = get_option('combo_store_automation_triggers', []);
+        return is_array($types) && in_array($type, $types, true);
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* Routes: workflows                                                 */
+    /* ---------------------------------------------------------------- */
+
+    public function get_automations($request)
+    {
+        $user = $this->admin($request);
+        if (is_wp_error($user)) return $user;
+        $this->maybe_upgrade_schema();
+
+        global $wpdb;
+        $t = $this->tables();
+        $b = $this->body($request);
+        $where = '1=1';
+        $args = [];
+        if (!empty($b['status']) && in_array($b['status'], ['active', 'paused'], true)) {
+            $where .= ' AND status = %s';
+            $args[] = $b['status'];
+        }
+        if (!empty($b['search'])) {
+            $where .= ' AND name LIKE %s';
+            $args[] = '%' . $wpdb->esc_like(sanitize_text_field($b['search'])) . '%';
+        }
+        $sql = "SELECT * FROM {$t['automations']} WHERE $where ORDER BY updated_at DESC LIMIT 500";
+        $rows = $args ? $wpdb->get_results($wpdb->prepare($sql, $args)) : $wpdb->get_results($sql);
+
+        $stats = $wpdb->get_row($wpdb->prepare(
+            "SELECT COUNT(*) total, SUM(status IN ('success','filtered')) ok, SUM(status = 'failed') failed, SUM(status IN ('queued','running','waiting')) pending FROM {$t['runs']} WHERE created_at >= %s",
+            gmdate('Y-m-d H:i:s', current_time('timestamp') - DAY_IN_SECONDS)
+        ));
+
+        return [
+            'automations' => array_map(function ($r) {
+                return $this->shape($r, false);
+            }, (array) $rows),
+            'stats' => [
+                'runs_24h'    => (int) ($stats->total ?? 0),
+                'ok_24h'      => (int) ($stats->ok ?? 0),
+                'failed_24h'  => (int) ($stats->failed ?? 0),
+                'pending'     => (int) ($stats->pending ?? 0),
+            ],
+        ];
+    }
+
+    public function get_automation($request)
+    {
+        $user = $this->admin($request);
+        if (is_wp_error($user)) return $user;
+        $this->maybe_upgrade_schema();
+        global $wpdb;
+        $t = $this->tables();
+        $id = absint($this->body($request)['id'] ?? 0);
+        $row = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$t['automations']} WHERE id = %d", $id));
+        if (!$row) return $this->fail('not_found', 'Workflow not found', 404);
+        return ['automation' => $this->shape($row)];
+    }
+
+    public function save_automation($request)
+    {
+        $user = $this->admin($request);
+        if (is_wp_error($user)) return $user;
+        $this->maybe_upgrade_schema();
+
+        global $wpdb;
+        $t = $this->tables();
+        $b = $this->body($request);
+        $id = absint($b['id'] ?? 0);
+
+        $name = mb_substr(sanitize_text_field((string) ($b['name'] ?? '')), 0, 190);
+        if ($name === '') $name = 'Untitled workflow';
+        $trigger_type = (string) ($b['trigger']['type'] ?? 'manual');
+        if (!in_array($trigger_type, self::TRIGGERS, true)) return $this->fail('bad_trigger', 'Unknown trigger');
+        $trigger_config = $this->clean_config($b['trigger']['config'] ?? []);
+        $steps = $this->clean_steps($b['steps'] ?? []);
+        $status = ($b['status'] ?? 'paused') === 'active' ? 'active' : 'paused';
+
+        $existing = $id ? $wpdb->get_row($wpdb->prepare("SELECT * FROM {$t['automations']} WHERE id = %d", $id)) : null;
+        if ($id && !$existing) return $this->fail('not_found', 'Workflow not found', 404);
+
+        $webhook_key = $existing->webhook_key ?? '';
+        if ($trigger_type === 'webhook' && $webhook_key === '') $webhook_key = wp_generate_password(32, false, false);
+
+        $data = [
+            'name'           => $name,
+            'description'    => sanitize_textarea_field((string) ($b['description'] ?? '')),
+            'status'         => $status,
+            'trigger_type'   => $trigger_type,
+            'trigger_config' => self::json($trigger_config),
+            'steps'          => self::json($steps),
+            'webhook_key'    => $webhook_key,
+            'next_run_at'    => $trigger_type === 'schedule' ? $this->next_schedule_time($trigger_config, null) : null,
+            'updated_at'     => $this->now(),
+        ];
+
+        if ($existing) {
+            $wpdb->update($t['automations'], $data, ['id' => $id]);
+        } else {
+            $data['created_at'] = $this->now();
+            $data['created_by'] = (int) $user->ID;
+            $wpdb->insert($t['automations'], $data);
+            $id = (int) $wpdb->insert_id;
+        }
+        if ($wpdb->last_error) return $this->fail('db_error', 'Could not save the workflow', 500);
+
+        $this->refresh_trigger_index();
+        $row = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$t['automations']} WHERE id = %d", $id));
+        return ['status' => 'success', 'automation' => $this->shape($row)];
+    }
+
+    public function delete_automation($request)
+    {
+        $user = $this->admin($request);
+        if (is_wp_error($user)) return $user;
+        global $wpdb;
+        $t = $this->tables();
+        $ids = array_filter(array_map('absint', (array) ($this->body($request)['ids'] ?? [$this->body($request)['id'] ?? 0])));
+        if (!$ids) return $this->fail('no_ids', 'Nothing to delete');
+        $in = implode(',', $ids);
+        $wpdb->query("DELETE FROM {$t['automations']} WHERE id IN ($in)");
+        $wpdb->query("DELETE FROM {$t['runs']} WHERE automation_id IN ($in)");
+        $this->refresh_trigger_index();
+        return ['status' => 'success', 'deleted' => count($ids)];
+    }
+
+    public function set_automation_status($request)
+    {
+        $user = $this->admin($request);
+        if (is_wp_error($user)) return $user;
+        global $wpdb;
+        $t = $this->tables();
+        $b = $this->body($request);
+        $id = absint($b['id'] ?? 0);
+        $status = ($b['status'] ?? '') === 'active' ? 'active' : 'paused';
+        $row = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$t['automations']} WHERE id = %d", $id));
+        if (!$row) return $this->fail('not_found', 'Workflow not found', 404);
+        $update = ['status' => $status, 'updated_at' => $this->now()];
+        if ($row->trigger_type === 'schedule') $update['next_run_at'] = $this->next_schedule_time(self::decode($row->trigger_config), null);
+        $wpdb->update($t['automations'], $update, ['id' => $id]);
+        $this->refresh_trigger_index();
+        $row = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$t['automations']} WHERE id = %d", $id));
+        return ['status' => 'success', 'automation' => $this->shape($row, false)];
+    }
+
+    /**
+     * Run a workflow now and wait for it (a delay step still parks it). Body:
+     * id, or an unsaved { trigger, steps } to test; payload - trigger data to
+     * use instead of the sample.
+     */
+    public function run_automation($request)
+    {
+        $user = $this->admin($request);
+        if (is_wp_error($user)) return $user;
+        $this->maybe_upgrade_schema();
+        @set_time_limit(300);
+
+        global $wpdb;
+        $t = $this->tables();
+        $b = $this->body($request);
+        $id = absint($b['id'] ?? 0);
+        $row = $id ? $wpdb->get_row($wpdb->prepare("SELECT * FROM {$t['automations']} WHERE id = %d", $id)) : null;
+        if (!$row) return $this->fail('not_found', 'Save the workflow before running it', 404);
+
+        $payload = is_array($b['payload'] ?? null) ? $b['payload'] : $this->sample_trigger_data($row->trigger_type, self::decode($row->trigger_config));
+        $run_id = $this->enqueue($row, $payload, 0, true);
+        if (!$run_id) return $this->fail('enqueue_failed', 'Could not start the run', 500);
+
+        $this->execute_run($run_id);
+        $run = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$t['runs']} WHERE id = %d", $run_id));
+        return ['status' => 'success', 'run' => $this->shape_run($run, true)];
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* Routes: runs                                                      */
+    /* ---------------------------------------------------------------- */
+
+    private function shape_run($row, $full = false)
+    {
+        if (!$row) return null;
+        $out = [
+            'id'            => (int) $row->id,
+            'automation_id' => (int) $row->automation_id,
+            'status'        => (string) $row->status,
+            'trigger_type'  => (string) $row->trigger_type,
+            'step_index'    => (int) $row->step_index,
+            'error'         => (string) $row->error,
+            'resume_at'     => $row->resume_at,
+            'created_at'    => $row->created_at,
+            'started_at'    => $row->started_at,
+            'finished_at'   => $row->finished_at,
+            'automation_name' => isset($row->automation_name) ? (string) $row->automation_name : '',
+        ];
+        $log = self::decode($row->log);
+        $out['log_count'] = count($log);
+        if ($full) {
+            $out['log'] = $log;
+            $out['context'] = self::decode($row->context);
+        }
+        return $out;
+    }
+
+    public function get_automation_runs($request)
+    {
+        $user = $this->admin($request);
+        if (is_wp_error($user)) return $user;
+        $this->maybe_upgrade_schema();
+        global $wpdb;
+        $t = $this->tables();
+        $b = $this->body($request);
+        $per_page = min(100, max(1, absint($b['per_page'] ?? 25)));
+        $page = max(1, absint($b['page'] ?? 1));
+
+        $where = '1=1';
+        $args = [];
+        if (!empty($b['automation_id'])) {
+            $where .= ' AND r.automation_id = %d';
+            $args[] = absint($b['automation_id']);
+        }
+        if (!empty($b['status'])) {
+            $where .= ' AND r.status = %s';
+            $args[] = sanitize_key($b['status']);
+        }
+        $count_sql = "SELECT COUNT(*) FROM {$t['runs']} r WHERE $where";
+        $total = (int) ($args ? $wpdb->get_var($wpdb->prepare($count_sql, $args)) : $wpdb->get_var($count_sql));
+        $sql = "SELECT r.id, r.automation_id, r.status, r.trigger_type, r.step_index, r.error, r.resume_at, r.created_at, r.started_at, r.finished_at, r.log, a.name automation_name
+            FROM {$t['runs']} r LEFT JOIN {$t['automations']} a ON a.id = r.automation_id
+            WHERE $where ORDER BY r.id DESC LIMIT %d OFFSET %d";
+        $rows = $wpdb->get_results($wpdb->prepare($sql, array_merge($args, [$per_page, ($page - 1) * $per_page])));
+
+        return [
+            'runs' => array_map(function ($r) {
+                return $this->shape_run($r);
+            }, (array) $rows),
+            'total' => $total,
+            'max_pages' => (int) ceil($total / $per_page),
+        ];
+    }
+
+    public function get_automation_run($request)
+    {
+        $user = $this->admin($request);
+        if (is_wp_error($user)) return $user;
+        global $wpdb;
+        $t = $this->tables();
+        $id = absint($this->body($request)['id'] ?? 0);
+        $row = $wpdb->get_row($wpdb->prepare(
+            "SELECT r.*, a.name automation_name FROM {$t['runs']} r LEFT JOIN {$t['automations']} a ON a.id = r.automation_id WHERE r.id = %d",
+            $id
+        ));
+        if (!$row) return $this->fail('not_found', 'Run not found', 404);
+        return ['run' => $this->shape_run($row, true)];
+    }
+
+    public function delete_automation_runs($request)
+    {
+        $user = $this->admin($request);
+        if (is_wp_error($user)) return $user;
+        global $wpdb;
+        $t = $this->tables();
+        $b = $this->body($request);
+        if (!empty($b['all'])) {
+            $deleted = $wpdb->query("DELETE FROM {$t['runs']} WHERE status NOT IN ('queued','running','waiting')");
+        } else {
+            $ids = array_filter(array_map('absint', (array) ($b['ids'] ?? [])));
+            if (!$ids) return $this->fail('no_ids', 'Nothing to delete');
+            $deleted = $wpdb->query("DELETE FROM {$t['runs']} WHERE id IN (" . implode(',', $ids) . ")");
+        }
+        return ['status' => 'success', 'deleted' => (int) $deleted];
+    }
+
+    /** What the builder's pickers need: lists, managers, forms seen, statuses, which AI keys are set. */
+    public function get_automation_meta($request)
+    {
+        $user = $this->admin($request);
+        if (is_wp_error($user)) return $user;
+        global $wpdb;
+
+        $lists = [];
+        $lt = $wpdb->prefix . 'cstore_mkt_lists';
+        if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $lt)) === $lt) {
+            foreach ((array) $wpdb->get_results("SELECT id, name FROM $lt ORDER BY name LIMIT 200") as $l) {
+                $lists[] = ['id' => (int) $l->id, 'name' => (string) $l->name];
+            }
+        }
+
+        $forms = [];
+        $ft = $wpdb->prefix . 'cstore_form_entries';
+        if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $ft)) === $ft) {
+            foreach ((array) $wpdb->get_results("SELECT form_id, MAX(form_name) form_name FROM $ft GROUP BY form_id ORDER BY MAX(id) DESC LIMIT 100") as $f) {
+                $forms[] = ['id' => (string) $f->form_id, 'name' => (string) $f->form_name];
+            }
+        }
+
+        $staff = [];
+        foreach (get_users(['role__in' => ['administrator', 'store_manager', 'support_agent'], 'number' => 200, 'fields' => ['ID', 'display_name']]) as $u) {
+            $roles = (array) (get_userdata($u->ID)->roles ?? []);
+            $staff[] = ['id' => (int) $u->ID, 'name' => (string) $u->display_name, 'roles' => array_values($roles)];
+        }
+
+        $categories = [];
+        foreach (get_terms(['taxonomy' => 'category', 'hide_empty' => false, 'number' => 200]) as $term) {
+            if (is_object($term)) $categories[] = ['id' => (int) $term->term_id, 'name' => (string) $term->name];
+        }
+
+        $events = [];
+        $at = $wpdb->prefix . 'cstore_activities';
+        if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $at)) === $at) {
+            $events = array_values(array_map('strval', (array) $wpdb->get_col("SELECT DISTINCT event FROM $at ORDER BY event LIMIT 100")));
+        }
+
+        $ai = [];
+        foreach (['anthropic', 'gemini', 'openai', 'pollinations'] as $p) {
+            $k = $this->api_key($p);
+            $ai[$p] = ['configured' => $k['key'] !== '' || $p === 'pollinations', 'model' => $k['model'], 'imageModel' => $k['imageModel']];
+        }
+
+        return [
+            'lists' => $lists,
+            'forms' => $forms,
+            'staff' => $staff,
+            'categories' => $categories,
+            'events' => $events,
+            'ai' => $ai,
+            'site' => ['name' => get_bloginfo('name'), 'url' => home_url('/')],
+            'cron' => [
+                'next_tick' => wp_next_scheduled('cstore_automation_tick') ? gmdate('c', wp_next_scheduled('cstore_automation_tick')) : null,
+                'disabled' => defined('DISABLE_WP_CRON') && DISABLE_WP_CRON,
+            ],
+        ];
+    }
+
+    /** Incoming webhook: ?key= picks the workflow; the JSON / form body and query become trigger data. */
+    public function automation_webhook($request)
+    {
+        $this->maybe_upgrade_schema();
+        global $wpdb;
+        $t = $this->tables();
+        $key = preg_replace('/[^a-zA-Z0-9]/', '', (string) $request->get_param('key'));
+        if (strlen($key) < 20) return $this->fail('bad_key', 'Unknown webhook', 404);
+        $row = $wpdb->get_row($wpdb->prepare(
+            "SELECT * FROM {$t['automations']} WHERE webhook_key = %s AND trigger_type = 'webhook' AND status = 'active'",
+            $key
+        ));
+        if (!$row) return $this->fail('bad_key', 'Unknown webhook', 404);
+
+        $body = json_decode($request->get_body(), true);
+        if (!is_array($body)) $body = (array) $request->get_body_params();
+        $query = (array) $request->get_query_params();
+        unset($query['key']);
+
+        $run_id = $this->enqueue($row, [
+            'body'   => $this->clean_config($body),
+            'query'  => $this->clean_config($query),
+            'method' => $request->get_method(),
+        ]);
+        if (!$run_id) return $this->fail('throttled', 'Too many requests', 429);
+        $this->kick();
+        return ['status' => 'queued', 'run_id' => $run_id];
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* Triggers                                                          */
+    /* ---------------------------------------------------------------- */
+
+    /**
+     * Queue a run of every active workflow on $type whose trigger settings
+     * accept $data. $match($config) decides per workflow.
+     */
+    private function fire($type, array $data, $match = null)
+    {
+        if (!$this->trigger_in_use($type)) return 0;
+        if (self::$depth >= self::MAX_DEPTH) return 0;
+
+        global $wpdb;
+        $t = $this->tables();
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT * FROM {$t['automations']} WHERE status = 'active' AND trigger_type = %s",
+            $type
+        ));
+        $queued = 0;
+        foreach ((array) $rows as $row) {
+            /* A workflow never triggers itself. */
+            if ((int) $row->id === self::$current_automation) continue;
+            $config = self::decode($row->trigger_config);
+            if ($match && !$match($config)) continue;
+            if ($this->enqueue($row, $data, self::$depth)) $queued++;
+        }
+        if ($queued) $this->kick();
+        return $queued;
+    }
+
+    private function enqueue($row, array $data, $depth = 0, $manual = false)
+    {
+        global $wpdb;
+        $t = $this->tables();
+        $config = self::decode($row->trigger_config);
+
+        if (!$manual) {
+            $max = isset($config['max_per_hour']) && $config['max_per_hour'] !== ''
+                ? absint($config['max_per_hour'])
+                : (in_array($row->trigger_type, self::PUBLIC_TRIGGERS, true) ? self::DEFAULT_MAX_PER_HOUR : 0);
+            if ($max > 0) {
+                $count = (int) $wpdb->get_var($wpdb->prepare(
+                    "SELECT COUNT(*) FROM {$t['runs']} WHERE automation_id = %d AND created_at >= %s",
+                    (int) $row->id,
+                    gmdate('Y-m-d H:i:s', current_time('timestamp') - HOUR_IN_SECONDS)
+                ));
+                if ($count >= $max) return 0;
+            }
+        }
+
+        $context = [
+            'trigger' => $data,
+            'steps'   => new \stdClass(),
+            'meta'    => ['automation_id' => (int) $row->id, 'automation_name' => (string) $row->name, 'manual' => $manual],
+        ];
+        $wpdb->insert($t['runs'], [
+            'automation_id' => (int) $row->id,
+            'status'        => 'queued',
+            'trigger_type'  => (string) $row->trigger_type,
+            'context'       => self::json($context),
+            'log'           => '[]',
+            'step_index'    => 0,
+            'depth'         => (int) $depth,
+            'created_at'    => $this->now(),
+        ]);
+        return (int) $wpdb->insert_id;
+    }
+
+    /** Ask WP-Cron to work the queue on its next request (and now, in the background). */
+    private function kick()
+    {
+        if (!wp_next_scheduled('cstore_automation_process')) {
+            wp_schedule_single_event(time(), 'cstore_automation_process');
+        }
+        if (!has_action('shutdown', 'spawn_cron') && function_exists('spawn_cron')) {
+            add_action('shutdown', 'spawn_cron');
+        }
+    }
+
+    private function order_row($order_id)
+    {
+        global $wpdb;
+        $ot = $wpdb->prefix . 'cstore_orders';
+        $order = $wpdb->get_row($wpdb->prepare("SELECT * FROM $ot WHERE id = %d", absint($order_id)), ARRAY_A);
+        if (!$order) return null;
+        foreach (['meta', 'assign_to'] as $k) {
+            $decoded = json_decode((string) ($order[$k] ?? ''), true);
+            if (is_array($decoded)) $order[$k] = $decoded;
+        }
+        $it = $wpdb->prefix . 'cstore_order_items';
+        $order['items'] = (array) $wpdb->get_results($wpdb->prepare(
+            "SELECT product_id, variation_id, product_name, sku, quantity, price, total FROM $it WHERE order_id = %d",
+            absint($order_id)
+        ), ARRAY_A);
+        $order['items_text'] = implode(', ', array_map(function ($i) {
+            return ($i['product_name'] ?? '') . ' x' . ($i['quantity'] ?? 1);
+        }, $order['items']));
+        return $order;
+    }
+
+    private function order_status_meta($order_id, $status = null)
+    {
+        global $wpdb;
+        $mt = $wpdb->prefix . 'cstore_orders_meta';
+        $key = '_automation_last_status';
+        $existing = $wpdb->get_row($wpdb->prepare("SELECT id, meta_value FROM $mt WHERE object_id = %d AND meta_key = %s", $order_id, $key));
+        if ($status === null) return $existing ? (string) $existing->meta_value : null;
+        if ($existing) {
+            $wpdb->update($mt, ['meta_value' => $status], ['id' => $existing->id]);
+        } else {
+            $wpdb->insert($mt, ['object_id' => $order_id, 'meta_key' => $key, 'meta_value' => $status]);
+        }
+        return $status;
+    }
+
+    public function on_order_created($params)
+    {
+        $order_id = absint($params['order_id'] ?? 0);
+        if (!$order_id) return;
+        $watching = $this->trigger_in_use('order_created') || $this->trigger_in_use('order_status_changed');
+        if (!$watching) return;
+        $order = $this->order_row($order_id);
+        if (!$order) return;
+        $this->order_status_meta($order_id, (string) $order['status']);
+
+        $this->fire('order_created', ['order_id' => $order_id, 'order' => $order], function ($c) use ($order) {
+            return $this->order_matches($c, $order);
+        });
+    }
+
+    public function on_order_updated($params)
+    {
+        $order_id = absint($params['order_id'] ?? $params['id'] ?? 0);
+        if (!$order_id) return;
+        if (!$this->trigger_in_use('order_updated') && !$this->trigger_in_use('order_status_changed')) return;
+        $order = $this->order_row($order_id);
+        if (!$order) return;
+
+        $this->fire('order_updated', ['order_id' => $order_id, 'order' => $order], function ($c) use ($order) {
+            return $this->order_matches($c, $order);
+        });
+
+        $old = $this->order_status_meta($order_id);
+        $new = (string) $order['status'];
+        if ($old === $new) return;
+        $this->order_status_meta($order_id, $new);
+        $this->fire('order_status_changed', ['order_id' => $order_id, 'order' => $order, 'old_status' => (string) $old, 'new_status' => $new], function ($c) use ($order, $old, $new) {
+            if (!empty($c['to']) && $c['to'] !== $new) return false;
+            if (!empty($c['from']) && $c['from'] !== (string) $old) return false;
+            return $this->order_matches($c, $order);
+        });
+    }
+
+    private function order_matches(array $c, array $order)
+    {
+        if (isset($c['min_total']) && $c['min_total'] !== '' && (float) $order['total_amount'] < (float) $c['min_total']) return false;
+        if (!empty($c['payment_method']) && strcasecmp((string) $c['payment_method'], (string) $order['payment_method']) !== 0) return false;
+        if (!empty($c['status']) && $c['status'] !== (string) $order['status']) return false;
+        return true;
+    }
+
+    public function on_form_submitted($form_id, $fields, $entry_id = 0, $form = null)
+    {
+        if (!$this->trigger_in_use('form_submitted')) return;
+        $values = [];
+        $email = '';
+        foreach ((array) $fields as $f) {
+            if (!is_array($f) || empty($f['name'])) continue;
+            $v = $f['value'] ?? '';
+            if (is_array($v)) {
+                $v = implode(', ', array_map(function ($x) {
+                    return is_array($x) ? ($x['name'] ?? '') : (string) $x;
+                }, $v));
+            }
+            $values[$f['name']] = $v;
+            if (!$email && ($f['type'] ?? '') === 'email') $email = $v;
+        }
+        $data = [
+            'form_id'   => (string) $form_id,
+            'form_name' => is_array($form) ? (string) ($form['options']['formName'] ?? $form['options']['name'] ?? '') : '',
+            'entry_id'  => (int) $entry_id,
+            'fields'    => $values,
+            'email'     => $email,
+        ];
+        $this->fire('form_submitted', $data, function ($c) use ($form_id) {
+            return empty($c['form_id']) || (string) $c['form_id'] === (string) $form_id;
+        });
+    }
+
+    /** The storefront activity log (ComboStoreActivitiy::create): cart events, page events and the popup's. */
+    public function on_activity($row, $id = 0)
+    {
+        if (!is_array($row)) return;
+        $event = (string) ($row['event'] ?? '');
+        $source = (string) ($row['source'] ?? '');
+        $value = json_decode((string) ($row['value'] ?? ''), true);
+        $data = [
+            'event'   => $event,
+            'source'  => $source,
+            'value'   => is_array($value) ? $value : [],
+            'userid'  => (int) ($row['userid'] ?? 0),
+            'user_email' => !empty($row['userid']) ? (string) (get_userdata((int) $row['userid'])->user_email ?? '') : '',
+            'ip'      => (string) ($row['ip'] ?? ''),
+            'country' => (string) ($row['country'] ?? ''),
+            'activity_id' => (int) $id,
+        ];
+
+        if (in_array($event, ['popupOpen', 'popupClose', 'popupClick'], true)) {
+            $data['popup_id'] = $source;
+            $data['action'] = substr($event, 5) === 'Open' ? 'open' : (substr($event, 5) === 'Close' ? 'close' : 'click');
+            $this->fire('popup_event', $data, function ($c) use ($data) {
+                if (!empty($c['popup_id']) && $c['popup_id'] !== $data['popup_id']) return false;
+                if (!empty($c['action']) && $c['action'] !== 'any' && $c['action'] !== $data['action']) return false;
+                return true;
+            });
+        }
+
+        $this->fire('storefront_event', $data, function ($c) use ($event, $source) {
+            if (!empty($c['event']) && $c['event'] !== $event) return false;
+            if (!empty($c['source']) && stripos($source, (string) $c['source']) === false) return false;
+            return true;
+        });
+    }
+
+    public function on_contact_subscribed($contact_id)
+    {
+        if (!$this->trigger_in_use('contact_subscribed')) return;
+        global $wpdb;
+        $ct = $wpdb->prefix . 'cstore_mkt_contacts';
+        $contact = $wpdb->get_row($wpdb->prepare("SELECT * FROM $ct WHERE id = %d", absint($contact_id)), ARRAY_A);
+        if (!$contact) return;
+        $this->fire('contact_subscribed', ['contact_id' => (int) $contact_id, 'contact' => $contact, 'email' => (string) ($contact['email'] ?? '')]);
+    }
+
+    public function on_low_stock($product_id)
+    {
+        if (!$this->trigger_in_use('low_stock')) return;
+        $this->fire('low_stock', ['product_id' => (int) $product_id, 'product' => $this->post_data((int) $product_id)]);
+    }
+
+    public function on_post_status($new, $old, $post)
+    {
+        if ($new !== 'publish' || $old === 'publish' || !is_object($post)) return;
+        if (!in_array($post->post_type, ['post', 'page', 'cmb_product'], true)) return;
+        if (!$this->trigger_in_use('post_published')) return;
+        $this->fire('post_published', ['post_id' => (int) $post->ID, 'post' => $this->post_data((int) $post->ID)], function ($c) use ($post) {
+            return empty($c['post_type']) || $c['post_type'] === $post->post_type;
+        });
+    }
+
+    public function on_delivery_status($delivery_id, $new = '', $old = '')
+    {
+        if (!$this->trigger_in_use('delivery_status_changed')) return;
+        global $wpdb;
+        $dt = $wpdb->prefix . 'cstore_deliveries';
+        $delivery = $wpdb->get_row($wpdb->prepare("SELECT * FROM $dt WHERE id = %d", absint($delivery_id)), ARRAY_A);
+        $this->fire('delivery_status_changed', [
+            'delivery_id' => (int) $delivery_id,
+            'delivery' => $delivery ?: [],
+            'order_id' => (int) ($delivery['order_id'] ?? 0),
+            'new_status' => (string) $new,
+            'old_status' => (string) $old,
+        ], function ($c) use ($new) {
+            return empty($c['to']) || $c['to'] === $new;
+        });
+    }
+
+    private function post_data($post_id)
+    {
+        $post = get_post($post_id);
+        if (!$post) return [];
+        $terms = get_the_terms($post, $post->post_type === 'cmb_product' ? 'product_cat' : 'category');
+        $data = [
+            'id'        => (int) $post->ID,
+            'type'      => (string) $post->post_type,
+            'status'    => (string) $post->post_status,
+            'title'     => (string) $post->post_title,
+            'slug'      => (string) $post->post_name,
+            'excerpt'   => (string) $post->post_excerpt,
+            'content'   => mb_substr(wp_strip_all_tags((string) $post->post_content), 0, 4000),
+            'url'       => (string) get_permalink($post),
+            'date'      => (string) $post->post_date,
+            'thumbnail_id' => (int) get_post_thumbnail_id($post),
+            'thumbnail_url' => (string) get_the_post_thumbnail_url($post, 'full'),
+            'categories' => is_array($terms) ? implode(', ', wp_list_pluck($terms, 'name')) : '',
+        ];
+        if ($post->post_type === 'cmb_product') {
+            global $wpdb;
+            $pt = $wpdb->prefix . 'cstore_products';
+            $p = $wpdb->get_row($wpdb->prepare("SELECT sku, regular_price, sale_price, stock_status, stock_count FROM $pt WHERE product_id = %d", $post_id), ARRAY_A);
+            if ($p) $data = array_merge($data, $p);
+        }
+        return $data;
+    }
+
+    /** Data for "Run now": the latest real record for the trigger, so tags resolve. */
+    private function sample_trigger_data($type, array $config)
+    {
+        global $wpdb;
+        switch ($type) {
+            case 'order_created':
+            case 'order_updated':
+            case 'order_status_changed':
+                $id = (int) $wpdb->get_var("SELECT id FROM {$wpdb->prefix}cstore_orders ORDER BY id DESC LIMIT 1");
+                $order = $id ? $this->order_row($id) : null;
+                return ['order_id' => $id, 'order' => $order ?: [], 'old_status' => 'pending', 'new_status' => (string) ($config['to'] ?? ($order['status'] ?? '')), 'sample' => true];
+            case 'form_submitted':
+                $ft = $wpdb->prefix . 'cstore_form_entries';
+                $row = $wpdb->get_row(!empty($config['form_id'])
+                    ? $wpdb->prepare("SELECT * FROM $ft WHERE form_id = %s ORDER BY id DESC LIMIT 1", $config['form_id'])
+                    : "SELECT * FROM $ft ORDER BY id DESC LIMIT 1");
+                $fields = [];
+                $email = '';
+                foreach (self::decode($row->fields ?? '') as $f) {
+                    $v = $f['value'] ?? '';
+                    $fields[$f['name'] ?? ''] = is_array($v) ? implode(', ', array_map(function ($x) {
+                        return is_array($x) ? ($x['name'] ?? '') : (string) $x;
+                    }, $v)) : $v;
+                    if (!$email && ($f['type'] ?? '') === 'email') $email = $fields[$f['name'] ?? ''];
+                }
+                return ['form_id' => (string) ($row->form_id ?? $config['form_id'] ?? ''), 'form_name' => (string) ($row->form_name ?? ''), 'entry_id' => (int) ($row->id ?? 0), 'fields' => $fields, 'email' => $email ?: (string) ($row->email ?? ''), 'sample' => true];
+            case 'storefront_event':
+            case 'popup_event':
+                $event = $type === 'popup_event' ? 'popupOpen' : ((string) ($config['event'] ?? '') ?: 'addToCart');
+                $user = wp_get_current_user();
+                return ['event' => $event, 'source' => (string) ($config['popup_id'] ?? $config['source'] ?? 'sample'), 'popup_id' => (string) ($config['popup_id'] ?? ''), 'action' => (string) ($config['action'] ?? 'open'), 'value' => ['productId' => 0], 'userid' => 0, 'user_email' => (string) ($user->user_email ?? ''), 'ip' => '127.0.0.1', 'country' => '', 'sample' => true];
+            case 'contact_subscribed':
+                $c = $wpdb->get_row("SELECT * FROM {$wpdb->prefix}cstore_mkt_contacts ORDER BY id DESC LIMIT 1", ARRAY_A);
+                return ['contact_id' => (int) ($c['id'] ?? 0), 'contact' => $c ?: [], 'email' => (string) ($c['email'] ?? ''), 'sample' => true];
+            case 'low_stock':
+            case 'post_published':
+                $post_type = $type === 'low_stock' ? 'cmb_product' : ((string) ($config['post_type'] ?? '') ?: 'post');
+                $ids = get_posts(['post_type' => $post_type, 'post_status' => 'any', 'numberposts' => 1, 'fields' => 'ids']);
+                $pid = (int) ($ids[0] ?? 0);
+                return $type === 'low_stock' ? ['product_id' => $pid, 'product' => $this->post_data($pid), 'sample' => true] : ['post_id' => $pid, 'post' => $this->post_data($pid), 'sample' => true];
+            case 'delivery_status_changed':
+                $d = $wpdb->get_row("SELECT * FROM {$wpdb->prefix}cstore_deliveries ORDER BY id DESC LIMIT 1", ARRAY_A);
+                return ['delivery_id' => (int) ($d['id'] ?? 0), 'delivery' => $d ?: [], 'order_id' => (int) ($d['order_id'] ?? 0), 'new_status' => (string) ($config['to'] ?? 'delivered'), 'old_status' => '', 'sample' => true];
+            case 'webhook':
+                return ['body' => ['sample' => true], 'query' => [], 'method' => 'POST', 'sample' => true];
+            default:
+                return ['time' => $this->now()];
+        }
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* Cron                                                              */
+    /* ---------------------------------------------------------------- */
+
+    public function cron_schedules($schedules)
+    {
+        if (!isset($schedules['cstore_every_minute'])) {
+            $schedules['cstore_every_minute'] = ['interval' => 60, 'display' => 'Every minute (ComboStore)'];
+        }
+        return $schedules;
+    }
+
+    public function schedule_tick()
+    {
+        if (!wp_next_scheduled('cstore_automation_tick')) {
+            wp_schedule_event(time() + 60, 'cstore_every_minute', 'cstore_automation_tick');
+        }
+    }
+
+    /** Every minute: start due scheduled workflows, then work the queue; once a day, prune old runs. */
+    public function tick()
+    {
+        if ((int) get_option('combo_store_automation_schema', 0) < self::SCHEMA_VERSION) return;
+        global $wpdb;
+        $t = $this->tables();
+        $now = $this->now();
+
+        $due = $wpdb->get_results($wpdb->prepare(
+            "SELECT * FROM {$t['automations']} WHERE status = 'active' AND trigger_type = 'schedule' AND next_run_at IS NOT NULL AND next_run_at <= %s",
+            $now
+        ));
+        foreach ((array) $due as $row) {
+            $config = self::decode($row->trigger_config);
+            /* Move next_run_at first, so a slow run cannot be started twice. */
+            $wpdb->update($t['automations'], ['next_run_at' => $this->next_schedule_time($config, $row->next_run_at)], ['id' => (int) $row->id]);
+            $this->enqueue($row, ['time' => $now, 'scheduled_for' => $row->next_run_at]);
+        }
+
+        $this->process_queue();
+
+        if (get_transient('cstore_automation_pruned') === false) {
+            set_transient('cstore_automation_pruned', 1, DAY_IN_SECONDS);
+            $wpdb->query($wpdb->prepare(
+                "DELETE FROM {$t['runs']} WHERE status NOT IN ('queued','running','waiting') AND created_at < %s",
+                gmdate('Y-m-d H:i:s', current_time('timestamp') - self::KEEP_RUNS_DAYS * DAY_IN_SECONDS)
+            ));
+        }
+    }
+
+    /**
+     * The next time a schedule trigger is due, in site time. Config: every
+     * (number), unit (minutes|hours|days|weeks), at (HH:MM, for days / weeks).
+     */
+    private function next_schedule_time(array $config, $from)
+    {
+        $every = max(1, absint($config['every'] ?? 1));
+        $unit = in_array($config['unit'] ?? '', ['minutes', 'hours', 'days', 'weeks'], true) ? $config['unit'] : 'days';
+        if ($unit === 'minutes') $every = max(5, $every);
+        $seconds = ['minutes' => 60, 'hours' => HOUR_IN_SECONDS, 'days' => DAY_IN_SECONDS, 'weeks' => WEEK_IN_SECONDS][$unit] * $every;
+
+        $now = current_time('timestamp');
+        $base = $from ? strtotime($from) : 0;
+        $next = $base ? $base + $seconds : $now + ($unit === 'minutes' || $unit === 'hours' ? $seconds : 0);
+
+        if (in_array($unit, ['days', 'weeks'], true) && preg_match('/^(\d{1,2}):(\d{2})$/', (string) ($config['at'] ?? ''), $m)) {
+            $day = strtotime(gmdate('Y-m-d', $base ? $next : $now) . sprintf(' %02d:%02d:00', min(23, (int) $m[1]), min(59, (int) $m[2])));
+            $next = $day;
+            if (!$base && $next <= $now) $next += DAY_IN_SECONDS;
+        } elseif (!$base && in_array($unit, ['days', 'weeks'], true)) {
+            $next = $now + 60;
+        }
+        while ($next <= $now) $next += $seconds;
+        return gmdate('Y-m-d H:i:s', $next);
+    }
+
+    public function process_queue()
+    {
+        if ((int) get_option('combo_store_automation_schema', 0) < self::SCHEMA_VERSION) return;
+        global $wpdb;
+        $t = $this->tables();
+        $lock = 'cstore_automation_queue_' . get_current_blog_id();
+        if (!$wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 0)', $lock))) return;
+
+        @set_time_limit(self::TICK_SECONDS + 60);
+        $started = time();
+        try {
+            /* Runs stuck "running" for 15 minutes died with their request: fail them. */
+            $wpdb->query($wpdb->prepare(
+                "UPDATE {$t['runs']} SET status = 'failed', error = 'The run stopped unexpectedly (timeout).', finished_at = %s WHERE status = 'running' AND started_at < %s",
+                $this->now(),
+                gmdate('Y-m-d H:i:s', current_time('timestamp') - 15 * MINUTE_IN_SECONDS)
+            ));
+            for ($i = 0; $i < self::TICK_RUNS && time() - $started < self::TICK_SECONDS; $i++) {
+                $id = (int) $wpdb->get_var($wpdb->prepare(
+                    "SELECT id FROM {$t['runs']} WHERE status = 'queued' OR (status = 'waiting' AND resume_at <= %s) ORDER BY id ASC LIMIT 1",
+                    $this->now()
+                ));
+                if (!$id) break;
+                $this->execute_run($id);
+            }
+        } finally {
+            $wpdb->query($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock));
+        }
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* Executor                                                          */
+    /* ---------------------------------------------------------------- */
+
+    public function execute_run($run_id)
+    {
+        global $wpdb;
+        $t = $this->tables();
+
+        /* Claim it: only one worker moves a run from queued / waiting to running. */
+        $claimed = $wpdb->query($wpdb->prepare(
+            "UPDATE {$t['runs']} SET status = 'running', started_at = COALESCE(started_at, %s) WHERE id = %d AND status IN ('queued','waiting')",
+            $this->now(),
+            $run_id
+        ));
+        if (!$claimed) return false;
+
+        $run = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$t['runs']} WHERE id = %d", $run_id));
+        $automation = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$t['automations']} WHERE id = %d", (int) $run->automation_id));
+        if (!$automation) {
+            $wpdb->update($t['runs'], ['status' => 'failed', 'error' => 'The workflow was deleted.', 'finished_at' => $this->now()], ['id' => $run_id]);
+            return false;
+        }
+
+        $steps = self::decode($automation->steps);
+        $context = self::decode($run->context);
+        if (!isset($context['steps']) || !is_array($context['steps'])) $context['steps'] = [];
+        $context['site'] = ['name' => get_bloginfo('name'), 'url' => home_url('/'), 'admin_email' => get_option('admin_email')];
+        $context['now'] = $this->now();
+        $context['today'] = current_time('Y-m-d');
+        $log = self::decode($run->log);
+        $index = (int) $run->step_index;
+        $status = 'success';
+        $error = '';
+        $resume_at = null;
+
+        $prev_depth = self::$depth;
+        $prev_auto = self::$current_automation;
+        self::$depth = (int) $run->depth + 1;
+        self::$current_automation = (int) $automation->id;
+
+        try {
+            for (; $index < count($steps); $index++) {
+                $step = $steps[$index];
+                $entry = ['step' => $step['id'], 'type' => $step['type'], 'name' => $step['name'] ?? '', 'started_at' => $this->now()];
+                if (!empty($step['disabled'])) {
+                    $log[] = $entry + ['status' => 'skipped', 'message' => 'Step is turned off'];
+                    continue;
+                }
+                $t0 = microtime(true);
+                try {
+                    $config = $this->resolve_config($step['config'] ?? [], $context);
+                    $result = $this->run_step($step['type'], $config, $context, $automation);
+                } catch (\Throwable $e) {
+                    $result = new WP_Error('step_exception', $e->getMessage());
+                }
+                $entry['ms'] = (int) round((microtime(true) - $t0) * 1000);
+
+                if (is_wp_error($result)) {
+                    $entry['status'] = 'failed';
+                    $entry['message'] = $result->get_error_message();
+                    $log[] = $entry;
+                    if (!empty($step['continue_on_error'])) {
+                        $context['steps'][$step['id']] = ['error' => $result->get_error_message()];
+                        continue;
+                    }
+                    $status = 'failed';
+                    $error = sprintf('Step %d (%s): %s', $index + 1, $step['name'] ?: $step['type'], $result->get_error_message());
+                    break;
+                }
+
+                $control = $result['_control'] ?? null;
+                unset($result['_control']);
+                $context['steps'][$step['id']] = $result;
+                $entry['status'] = 'success';
+                $entry['output'] = $this->trim_output($result);
+                if ($control === 'stop') {
+                    $entry['status'] = 'filtered';
+                    $entry['message'] = 'Condition not met - the run stopped here.';
+                    $log[] = $entry;
+                    $status = 'filtered';
+                    $index++;
+                    break;
+                }
+                if (is_array($control) && ($control['wait_until'] ?? '')) {
+                    $entry['status'] = 'waiting';
+                    $entry['message'] = 'Waiting until ' . $control['wait_until'];
+                    $log[] = $entry;
+                    $status = 'waiting';
+                    $resume_at = $control['wait_until'];
+                    $index++;
+                    break;
+                }
+                $log[] = $entry;
+            }
+        } finally {
+            self::$depth = $prev_depth;
+            self::$current_automation = $prev_auto;
+        }
+
+        if ($status === 'success' || $status === 'filtered') $this->mark_handled($context, (int) $automation->id);
+
+        $finished = in_array($status, ['success', 'failed', 'filtered'], true);
+        $wpdb->update($t['runs'], [
+            'status'      => $status,
+            'context'     => self::json($this->trim_context($context)),
+            'log'         => self::json($log),
+            'step_index'  => $index,
+            'error'       => $error,
+            'resume_at'   => $resume_at,
+            'finished_at' => $finished ? $this->now() : null,
+        ], ['id' => $run_id]);
+
+        if ($finished) {
+            $wpdb->query($wpdb->prepare(
+                "UPDATE {$t['automations']} SET runs_count = runs_count + 1, failed_count = failed_count + %d, last_run_at = %s WHERE id = %d",
+                $status === 'failed' ? 1 : 0,
+                $this->now(),
+                (int) $automation->id
+            ));
+        }
+        return $status;
+    }
+
+    /** Big values (base64, long texts) are cut in the log; the context keeps what later steps need. */
+    private function trim_output($value, $depth = 0)
+    {
+        if (is_string($value)) return mb_strlen($value) > 3000 ? mb_substr($value, 0, 3000) . '…' : $value;
+        if (!is_array($value) || $depth > 4) return $value;
+        $out = [];
+        foreach (array_slice($value, 0, 50, true) as $k => $v) $out[$k] = $this->trim_output($v, $depth + 1);
+        return $out;
+    }
+
+    private function trim_context(array $context)
+    {
+        $json = self::json($context);
+        if (strlen($json) < 500000) return $context;
+        return $this->trim_output($context);
+    }
+
+    /** find_posts picked these; a workflow that finished with them does not pick them again. */
+    private function mark_handled(array $context, $automation_id)
+    {
+        foreach ((array) ($context['steps'] ?? []) as $out) {
+            if (!is_array($out) || empty($out['_handled'])) continue;
+            foreach ((array) $out['_handled'] as $post_id) {
+                update_post_meta((int) $post_id, '_cstore_automation_' . $automation_id, $this->now());
+            }
+        }
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* Templates                                                         */
+    /* ---------------------------------------------------------------- */
+
+    private function lookup($path, array $context)
+    {
+        $node = $context;
+        foreach (explode('.', $path) as $key) {
+            if (is_array($node) && array_key_exists($key, $node)) {
+                $node = $node[$key];
+            } elseif (is_object($node) && isset($node->$key)) {
+                $node = $node->$key;
+            } else {
+                return null;
+            }
+        }
+        return $node;
+    }
+
+    /** "{{a.b}}" -> value. A string that is only one tag keeps the value's type (a list stays a list). */
+    public function render($text, array $context)
+    {
+        if (!is_string($text) || strpos($text, '{{') === false) return $text;
+        if (preg_match('/^\{\{\s*([a-zA-Z0-9_.\-]+)\s*\}\}$/', $text, $m)) {
+            $value = $this->lookup($m[1], $context);
+            return $value === null ? '' : $value;
+        }
+        return preg_replace_callback('/\{\{\s*([a-zA-Z0-9_.\-]+)\s*\}\}/', function ($m) use ($context) {
+            $value = $this->lookup($m[1], $context);
+            if ($value === null) return '';
+            if (is_bool($value)) return $value ? 'true' : 'false';
+            if (is_array($value) || is_object($value)) return self::json($value);
+            return (string) $value;
+        }, $text);
+    }
+
+    private function resolve_config($config, array $context)
+    {
+        if (is_string($config)) return $this->render($config, $context);
+        if (!is_array($config)) return $config;
+        $out = [];
+        foreach ($config as $k => $v) $out[$k] = $this->resolve_config($v, $context);
+        return $out;
+    }
+
+    private static function str($config, $key, $default = '')
+    {
+        $v = $config[$key] ?? $default;
+        if (is_array($v)) return self::json($v);
+        return trim((string) $v);
+    }
+
+    private static function id_list($value)
+    {
+        if (is_array($value)) $parts = $value;
+        else $parts = preg_split('/[\s,]+/', (string) $value);
+        return array_values(array_filter(array_map('absint', (array) $parts)));
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* Steps                                                             */
+    /* ---------------------------------------------------------------- */
+
+    private function run_step($type, array $c, array &$context, $automation)
+    {
+        switch ($type) {
+            case 'ai_text':       return $this->step_ai_text($c);
+            case 'ai_image':      return $this->step_ai_image($c);
+            case 'find_posts':    return $this->step_find_posts($c, $automation);
+            case 'create_post':   return $this->step_create_post($c);
+            case 'update_post':   return $this->step_update_post($c);
+            case 'set_thumbnail': return $this->step_set_thumbnail($c);
+            case 'product_seo':   return $this->step_product_seo($c);
+            case 'assign_order':  return $this->step_assign_order($c);
+            case 'update_order':  return $this->step_update_order($c);
+            case 'add_contact':   return $this->step_add_contact($c);
+            case 'send_email':    return $this->step_send_email($c);
+            case 'http_request':  return $this->step_http_request($c);
+            case 'condition':     return $this->step_condition($c);
+            case 'delay':         return $this->step_delay($c);
+        }
+        return new WP_Error('unknown_step', 'Unknown step type ' . $type);
+    }
+
+    /* ---- AI text -------------------------------------------------- */
+
+    private function step_ai_text(array $c)
+    {
+        $prompt = self::str($c, 'prompt');
+        if ($prompt === '') return new WP_Error('no_prompt', 'The prompt is empty.');
+        $format = in_array($c['format'] ?? '', ['text', 'html', 'json', 'markdown'], true) ? $c['format'] : 'text';
+        $system = self::str($c, 'system');
+        $format_rules = [
+            'html' => 'Answer with clean HTML only (p, h2, h3, ul, ol, li, strong, em, a, blockquote). No <html>, <head> or <body>, no code fences, no text before or after the HTML.',
+            'json' => 'Answer with one valid JSON value only - no code fences, no text before or after it.',
+            'markdown' => 'Answer in Markdown.',
+            'text' => 'Answer with the requested text only, without preamble.',
+        ];
+        $system = trim($system . "\n\n" . $format_rules[$format]);
+        $max_tokens = min(32000, max(256, absint($c['max_tokens'] ?? 0) ?: 16000));
+        $provider = in_array($c['provider'] ?? '', ['anthropic', 'gemini', 'openai'], true) ? $c['provider'] : $this->default_text_provider();
+        if (!$provider) return new WP_Error('no_ai_key', 'No AI key is set - add Anthropic, Gemini or OpenAI in Settings -> API Keys.');
+
+        $result = $this->ai_complete($provider, self::str($c, 'model'), $system, $prompt, $max_tokens);
+        if (is_wp_error($result)) return $result;
+        $text = trim($result['text']);
+        /* Models sometimes wrap the answer in a fence anyway. */
+        if (preg_match('/^```[a-zA-Z]*\s*\n([\s\S]*?)\n?```\s*$/', $text, $m)) $text = trim($m[1]);
+
+        $out = ['text' => $text, 'provider' => $provider, 'model' => $result['model']];
+        if ($format === 'json') {
+            $json = json_decode($text, true);
+            if ($json === null && preg_match('/[\{\[][\s\S]*[\}\]]/', $text, $m)) $json = json_decode($m[0], true);
+            if ($json === null) return new WP_Error('bad_json', 'The model did not answer with valid JSON.');
+            $out['json'] = $json;
+        }
+        if ($format === 'markdown' && class_exists('\Parsedown')) {
+            $out['html'] = (new \Parsedown())->text($text);
+        }
+        return $out;
+    }
+
+    private function default_text_provider()
+    {
+        foreach (['anthropic', 'gemini', 'openai'] as $p) {
+            if ($this->api_key($p)['key'] !== '') return $p;
+        }
+        return '';
+    }
+
+    private function ai_complete($provider, $model, $system, $prompt, $max_tokens)
+    {
+        $key = $this->api_key($provider);
+        if ($key['key'] === '') return new WP_Error('no_ai_key', "No $provider API key is set in Settings -> API Keys.");
+
+        if ($provider === 'anthropic') {
+            $model = $model ?: ($key['model'] ?: self::ANTHROPIC_DEFAULT_MODEL);
+            $body = [
+                'model'      => $model,
+                'max_tokens' => $max_tokens,
+                'messages'   => [['role' => 'user', 'content' => $prompt]],
+            ];
+            if ($system !== '') $body['system'] = $system;
+            $headers = [
+                'Content-Type'      => 'application/json',
+                'x-api-key'         => $key['key'],
+                'anthropic-version' => self::ANTHROPIC_VERSION,
+            ];
+            /* Server-side refusal fallback on the models that take it. */
+            if (in_array($model, ['claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5', 'claude-fable-5-1', 'claude-fable-5-2'], true)) {
+                $headers['anthropic-beta'] = 'server-side-fallback-2026-07-01';
+                $body['fallbacks'] = 'default';
+            }
+            $res = wp_remote_post('https://api.anthropic.com/v1/messages', ['timeout' => 280, 'headers' => $headers, 'body' => self::json($body)]);
+            if (is_wp_error($res)) return new WP_Error('ai_http', 'Could not reach Anthropic: ' . $res->get_error_message());
+            $data = json_decode(wp_remote_retrieve_body($res), true);
+            $code = wp_remote_retrieve_response_code($res);
+            if ($code >= 400) return new WP_Error('ai_error', 'Anthropic (' . $code . '): ' . ($data['error']['message'] ?? 'request failed'));
+            if (($data['stop_reason'] ?? '') === 'refusal') return new WP_Error('ai_refusal', 'Claude declined this request.');
+            $text = '';
+            foreach ((array) ($data['content'] ?? []) as $block) {
+                if (($block['type'] ?? '') === 'text') $text .= $block['text'];
+            }
+            if ($text === '') return new WP_Error('ai_empty', 'Claude returned no text.');
+            return ['text' => $text, 'model' => (string) ($data['model'] ?? $model)];
+        }
+
+        if ($provider === 'gemini') {
+            $model = $model ?: ($key['model'] ?: self::GEMINI_DEFAULT_MODEL);
+            $body = [
+                'contents' => [['role' => 'user', 'parts' => [['text' => $prompt]]]],
+                'generationConfig' => ['maxOutputTokens' => $max_tokens],
+            ];
+            if ($system !== '') $body['systemInstruction'] = ['parts' => [['text' => $system]]];
+            $res = wp_remote_post('https://generativelanguage.googleapis.com/v1beta/models/' . rawurlencode($model) . ':generateContent', [
+                'timeout' => 280,
+                'headers' => ['Content-Type' => 'application/json', 'x-goog-api-key' => $key['key']],
+                'body'    => self::json($body),
+            ]);
+            if (is_wp_error($res)) return new WP_Error('ai_http', 'Could not reach Gemini: ' . $res->get_error_message());
+            $data = json_decode(wp_remote_retrieve_body($res), true);
+            $code = wp_remote_retrieve_response_code($res);
+            if ($code >= 400) return new WP_Error('ai_error', 'Gemini (' . $code . '): ' . ($data['error']['message'] ?? 'request failed'));
+            $text = '';
+            foreach ((array) ($data['candidates'][0]['content']['parts'] ?? []) as $part) {
+                if (isset($part['text']) && empty($part['thought'])) $text .= $part['text'];
+            }
+            if ($text === '') return new WP_Error('ai_empty', 'Gemini returned no text' . (!empty($data['promptFeedback']['blockReason']) ? ' (' . $data['promptFeedback']['blockReason'] . ')' : '') . '.');
+            return ['text' => $text, 'model' => $model];
+        }
+
+        $model = $model ?: ($key['model'] ?: self::OPENAI_DEFAULT_MODEL);
+        $messages = [];
+        if ($system !== '') $messages[] = ['role' => 'system', 'content' => $system];
+        $messages[] = ['role' => 'user', 'content' => $prompt];
+        $res = wp_remote_post('https://api.openai.com/v1/chat/completions', [
+            'timeout' => 280,
+            'headers' => ['Content-Type' => 'application/json', 'Authorization' => 'Bearer ' . $key['key']],
+            'body'    => self::json(['model' => $model, 'messages' => $messages, 'max_completion_tokens' => $max_tokens]),
+        ]);
+        if (is_wp_error($res)) return new WP_Error('ai_http', 'Could not reach OpenAI: ' . $res->get_error_message());
+        $data = json_decode(wp_remote_retrieve_body($res), true);
+        $code = wp_remote_retrieve_response_code($res);
+        if ($code >= 400) return new WP_Error('ai_error', 'OpenAI (' . $code . '): ' . ($data['error']['message'] ?? 'request failed'));
+        $text = (string) ($data['choices'][0]['message']['content'] ?? '');
+        if ($text === '') return new WP_Error('ai_empty', 'OpenAI returned no text.');
+        return ['text' => $text, 'model' => $model];
+    }
+
+    /* ---- AI image -------------------------------------------------- */
+
+    private function step_ai_image(array $c)
+    {
+        $prompt = self::str($c, 'prompt');
+        if ($prompt === '') return new WP_Error('no_prompt', 'The image prompt is empty.');
+        $provider = in_array($c['provider'] ?? '', ['gemini', 'pollinations'], true) ? $c['provider'] : ($this->api_key('gemini')['key'] !== '' ? 'gemini' : 'pollinations');
+        $width = min(2048, max(256, absint($c['width'] ?? 0) ?: 1200));
+        $height = min(2048, max(256, absint($c['height'] ?? 0) ?: 800));
+
+        if ($provider === 'gemini') {
+            $key = $this->api_key('gemini');
+            if ($key['key'] === '') return new WP_Error('no_ai_key', 'No Gemini API key is set in Settings -> API Keys.');
+            $model = self::str($c, 'model') ?: ($key['imageModel'] ?: self::GEMINI_IMAGE_DEFAULT_MODEL);
+            $res = wp_remote_post('https://generativelanguage.googleapis.com/v1beta/interactions', [
+                'timeout' => 200,
+                'headers' => ['Content-Type' => 'application/json', 'x-goog-api-key' => $key['key'], 'Api-Revision' => '2026-05-20'],
+                'body'    => self::json(['model' => $model, 'input' => [['type' => 'text', 'text' => $prompt . "\nAspect ratio about {$width}x{$height}."]]]),
+            ]);
+            if (is_wp_error($res)) return new WP_Error('ai_http', 'Could not reach Gemini: ' . $res->get_error_message());
+            $data = json_decode(wp_remote_retrieve_body($res), true);
+            $code = wp_remote_retrieve_response_code($res);
+            if ($code >= 400) return new WP_Error('ai_error', 'Gemini (' . $code . '): ' . ($data['error']['message'] ?? 'request failed'));
+            $image = $this->find_image_block($data);
+            if (!$image) return new WP_Error('ai_empty', 'Gemini returned no image.');
+            $bytes = base64_decode($image['data']);
+            $mime = $image['mime'] ?: 'image/png';
+        } else {
+            $url = 'https://image.pollinations.ai/prompt/' . rawurlencode(mb_substr($prompt, 0, 1500)) . '?' . http_build_query(['width' => $width, 'height' => $height, 'nologo' => 'true', 'seed' => wp_rand(1, 999999)]);
+            $pkey = $this->api_key('pollinations')['key'];
+            $res = wp_remote_get($url, ['timeout' => 200, 'headers' => $pkey ? ['Authorization' => 'Bearer ' . $pkey] : []]);
+            if (is_wp_error($res)) return new WP_Error('ai_http', 'Could not reach Pollinations: ' . $res->get_error_message());
+            if (wp_remote_retrieve_response_code($res) >= 400) return new WP_Error('ai_error', 'Pollinations answered ' . wp_remote_retrieve_response_code($res));
+            $bytes = wp_remote_retrieve_body($res);
+            $mime = (string) wp_remote_retrieve_header($res, 'content-type') ?: 'image/jpeg';
+            $model = 'pollinations';
+        }
+
+        $title = self::str($c, 'title') ?: mb_substr($prompt, 0, 80);
+        $attachment = $this->save_image_bytes($bytes, $mime, $title, self::str($c, 'alt') ?: $title);
+        if (is_wp_error($attachment)) return $attachment;
+        return ['attachment_id' => $attachment, 'url' => (string) wp_get_attachment_url($attachment), 'provider' => $provider, 'model' => $model];
+    }
+
+    private function find_image_block($node)
+    {
+        if (!is_array($node)) return null;
+        if (($node['type'] ?? '') === 'thought') return null;
+        if (($node['type'] ?? '') === 'image' && is_string($node['data'] ?? null) && strlen($node['data']) > 100) {
+            return ['data' => $node['data'], 'mime' => $node['mime_type'] ?? $node['mimeType'] ?? ''];
+        }
+        $inline = $node['inlineData'] ?? $node['inline_data'] ?? null;
+        if (is_array($inline) && !empty($inline['data'])) return ['data' => $inline['data'], 'mime' => $inline['mimeType'] ?? $inline['mime_type'] ?? ''];
+        foreach ($node as $child) {
+            if (is_array($child)) {
+                $found = $this->find_image_block($child);
+                if ($found) return $found;
+            }
+        }
+        return null;
+    }
+
+    private function save_image_bytes($bytes, $mime, $title, $alt = '')
+    {
+        if (!is_string($bytes) || strlen($bytes) < 100) return new WP_Error('bad_image', 'The image was empty.');
+        $mime = strtolower(trim(explode(';', $mime)[0]));
+        $ext = ['image/png' => 'png', 'image/jpeg' => 'jpg', 'image/jpg' => 'jpg', 'image/webp' => 'webp', 'image/gif' => 'gif'][$mime] ?? '';
+        if ($ext === '') return new WP_Error('bad_image', 'Unsupported image type ' . $mime);
+        $name = sanitize_file_name(mb_substr(sanitize_title($title) ?: 'ai-image', 0, 60) . '-' . wp_generate_password(6, false, false) . '.' . $ext);
+        $upload = wp_upload_bits($name, null, $bytes);
+        if (!empty($upload['error'])) return new WP_Error('upload_failed', $upload['error']);
+        $check = wp_check_filetype_and_ext($upload['file'], $name);
+        if (empty($check['type']) || strpos($check['type'], 'image/') !== 0) {
+            @unlink($upload['file']);
+            return new WP_Error('bad_image', 'The file is not an image.');
+        }
+        $attachment_id = wp_insert_attachment([
+            'post_mime_type' => $check['type'],
+            'post_title'     => sanitize_text_field($title),
+            'post_status'    => 'inherit',
+        ], $upload['file']);
+        if (is_wp_error($attachment_id) || !$attachment_id) return new WP_Error('upload_failed', 'Could not add the image to the media library.');
+        require_once ABSPATH . 'wp-admin/includes/image.php';
+        wp_update_attachment_metadata($attachment_id, wp_generate_attachment_metadata($attachment_id, $upload['file']));
+        if ($alt !== '') update_post_meta($attachment_id, '_wp_attachment_image_alt', sanitize_text_field($alt));
+        update_post_meta($attachment_id, '_cstore_automation_image', 1);
+        return (int) $attachment_id;
+    }
+
+    /* ---- Posts ---------------------------------------------------- */
+
+    private function step_find_posts(array $c, $automation)
+    {
+        $post_type = in_array($c['post_type'] ?? '', ['post', 'page', 'cmb_product'], true) ? $c['post_type'] : 'post';
+        $status = in_array($c['status'] ?? '', ['draft', 'pending', 'publish', 'future', 'private', 'any'], true) ? $c['status'] : 'any';
+        $limit = min(20, max(1, absint($c['limit'] ?? 1)));
+        $args = [
+            'post_type'      => $post_type,
+            'post_status'    => $status === 'any' ? ['draft', 'pending', 'publish', 'future', 'private'] : $status,
+            'posts_per_page' => $limit,
+            'orderby'        => in_array($c['orderby'] ?? '', ['date', 'modified', 'title', 'rand'], true) ? $c['orderby'] : 'date',
+            'order'          => ($c['order'] ?? 'DESC') === 'ASC' ? 'ASC' : 'DESC',
+            'no_found_rows'  => true,
+            'meta_query'     => [],
+            'ignore_sticky_posts' => true,
+        ];
+        if (self::str($c, 'search') !== '') $args['s'] = self::str($c, 'search');
+        $ids = self::id_list($c['ids'] ?? '');
+        if ($ids) $args['post__in'] = $ids;
+        if ($post_type === 'post' && self::id_list($c['category'] ?? '')) $args['category__in'] = self::id_list($c['category']);
+
+        $missing = (string) ($c['missing'] ?? '');
+        if ($missing === 'thumbnail') {
+            $args['meta_query'][] = ['key' => '_thumbnail_id', 'compare' => 'NOT EXISTS'];
+        }
+        if (!isset($c['skip_handled']) || !empty($c['skip_handled'])) {
+            $args['meta_query'][] = ['key' => '_cstore_automation_' . (int) $automation->id, 'compare' => 'NOT EXISTS'];
+        }
+        if (in_array($missing, ['content', 'excerpt'], true)) {
+            $field = $missing === 'content' ? 'post_content' : 'post_excerpt';
+            $filter = function ($where) use ($field) {
+                global $wpdb;
+                return $where . " AND ({$wpdb->posts}.$field = '' OR {$wpdb->posts}.$field IS NULL)";
+            };
+            add_filter('posts_where', $filter);
+            $args['suppress_filters'] = false;
+        }
+        $query = new WP_Query($args);
+        if (isset($filter)) remove_filter('posts_where', $filter);
+
+        $items = [];
+        foreach ($query->posts as $post) $items[] = $this->post_data((int) $post->ID);
+        $out = [
+            'count'  => count($items),
+            'items'  => $items,
+            'first'  => $items[0] ?? new \stdClass(),
+            'ids'    => implode(',', wp_list_pluck($items, 'id')),
+            '_handled' => wp_list_pluck($items, 'id'),
+        ];
+        if (!$items && (!isset($c['stop_if_empty']) || !empty($c['stop_if_empty']))) {
+            $out['_control'] = 'stop';
+        }
+        return $out;
+    }
+
+    private function term_ids($value, $taxonomy)
+    {
+        $ids = [];
+        foreach (array_filter(array_map('trim', is_array($value) ? $value : explode(',', (string) $value))) as $part) {
+            if (ctype_digit((string) $part)) {
+                $ids[] = (int) $part;
+                continue;
+            }
+            $term = get_term_by('name', $part, $taxonomy);
+            if (!$term) {
+                $made = wp_insert_term(sanitize_text_field($part), $taxonomy);
+                if (!is_wp_error($made)) $ids[] = (int) $made['term_id'];
+            } else {
+                $ids[] = (int) $term->term_id;
+            }
+        }
+        return $ids;
+    }
+
+    private function clean_html($html)
+    {
+        return wp_kses_post((string) $html);
+    }
+
+    /**
+     * A slug in English letters only (a-z, 0-9, hyphens). WordPress keeps a
+     * Bangla (or any non-Latin) slug as percent-encoded UTF-8, which makes
+     * long, unreadable URLs; accents are transliterated and anything else
+     * non-ASCII is dropped. '' when nothing English is left.
+     */
+    private static function english_slug($value)
+    {
+        return ComboStoreEnglishSlugs::english_slug($value);
+    }
+
+    /** Whether a saved post_name is already an English slug (ComboStoreEnglishSlugs also enforces it on every blog post save). */
+    private static function is_english_slug($post_name)
+    {
+        return ComboStoreEnglishSlugs::is_english_slug($post_name);
+    }
+
+    private function step_create_post(array $c)
+    {
+        $title = sanitize_text_field(self::str($c, 'title'));
+        if ($title === '') return new WP_Error('no_title', 'The post title is empty.');
+        $post_type = in_array($c['post_type'] ?? '', ['post', 'page'], true) ? $c['post_type'] : 'post';
+        $status = in_array($c['status'] ?? '', ['draft', 'pending', 'publish', 'private'], true) ? $c['status'] : 'draft';
+
+        if (!empty($c['skip_duplicate'])) {
+            $existing = get_posts(['post_type' => $post_type, 'title' => $title, 'post_status' => 'any', 'numberposts' => 1, 'fields' => 'ids']);
+            if ($existing) return ['post_id' => (int) $existing[0], 'url' => get_permalink($existing[0]), 'title' => $title, 'existing' => true];
+        }
+
+        $author = absint($c['author'] ?? 0) ?: (int) ($this->first_admin_id());
+        $post_id = wp_insert_post([
+            'post_type'    => $post_type,
+            'post_title'   => $title,
+            'post_content' => $this->clean_html(self::str($c, 'content')),
+            'post_excerpt' => sanitize_textarea_field(self::str($c, 'excerpt')),
+            'post_status'  => $status,
+            'post_author'  => $author,
+            'post_name'    => self::english_slug(self::str($c, 'slug')),
+        ], true);
+        if (is_wp_error($post_id)) return $post_id;
+
+        /*
+            Blog URLs stay in English. With no usable slug, WordPress builds one
+            from the title, which for a Bangla title is percent-encoded Bangla;
+            the title is tried in English letters, then "post-{id}". Drafts too:
+            a draft's empty slug is otherwise made from the title on publish.
+        */
+        $saved_name = (string) get_post_field('post_name', $post_id);
+        if (!self::is_english_slug($saved_name)) {
+            $fallback = self::english_slug($title);
+            $fallback = strlen($fallback) >= 3 ? $fallback : $post_type . '-' . $post_id;
+            wp_update_post(['ID' => $post_id, 'post_name' => wp_unique_post_slug($fallback, $post_id, $status, $post_type, 0)]);
+        }
+
+        if ($post_type === 'post') {
+            $cats = $this->term_ids($c['categories'] ?? '', 'category');
+            if ($cats) wp_set_post_categories($post_id, $cats);
+            $tags = self::str($c, 'tags');
+            if ($tags !== '') wp_set_post_tags($post_id, $tags);
+        }
+        $thumb = absint($c['thumbnail_id'] ?? 0);
+        if ($thumb && wp_attachment_is_image($thumb)) set_post_thumbnail($post_id, $thumb);
+
+        return ['post_id' => (int) $post_id, 'url' => (string) get_permalink($post_id), 'title' => $title, 'status' => $status];
+    }
+
+    private function first_admin_id()
+    {
+        $admins = get_users(['role' => 'administrator', 'number' => 1, 'fields' => 'ID', 'orderby' => 'ID']);
+        return (int) ($admins[0] ?? 1);
+    }
+
+    private function step_update_post(array $c)
+    {
+        $post_id = absint($c['post_id'] ?? 0);
+        $post = $post_id ? get_post($post_id) : null;
+        if (!$post || !in_array($post->post_type, ['post', 'page', 'cmb_product'], true)) return new WP_Error('no_post', 'Post or product ' . $post_id . ' not found.');
+        $mode = in_array($c['mode'] ?? '', ['replace', 'append', 'prepend', 'if_empty'], true) ? $c['mode'] : 'replace';
+
+        $update = ['ID' => $post_id];
+        $changed = [];
+        $merge = function ($old, $new) use ($mode) {
+            if ($mode === 'append') return trim($old . "\n\n" . $new);
+            if ($mode === 'prepend') return trim($new . "\n\n" . $old);
+            if ($mode === 'if_empty') return trim(wp_strip_all_tags($old)) === '' ? $new : null;
+            return $new;
+        };
+        foreach (['title' => 'post_title', 'content' => 'post_content', 'excerpt' => 'post_excerpt'] as $key => $field) {
+            $value = self::str($c, $key);
+            if ($value === '') continue;
+            $value = $key === 'content' ? $this->clean_html($value) : ($key === 'title' ? sanitize_text_field($value) : sanitize_textarea_field($value));
+            $merged = $key === 'title' ? ($mode === 'if_empty' && $post->post_title !== '' ? null : $value) : $merge((string) $post->$field, $value);
+            if ($merged === null) continue;
+            $update[$field] = $merged;
+            $changed[] = $key;
+        }
+        if (in_array($c['status'] ?? '', ['draft', 'pending', 'publish', 'private'], true)) {
+            $update['post_status'] = $c['status'];
+            $changed[] = 'status';
+        }
+        /* English letters only; "Only fill empty ones" keeps a slug that is already English. */
+        $slug = self::english_slug(self::str($c, 'slug'));
+        if ($slug !== '' && !($mode === 'if_empty' && self::is_english_slug($post->post_name))) {
+            $update['post_name'] = $slug;
+            $changed[] = 'slug';
+        }
+        if (count($update) > 1) {
+            $result = wp_update_post($update, true);
+            if (is_wp_error($result)) return $result;
+        }
+        if ($post->post_type === 'post') {
+            $cats = $this->term_ids($c['categories'] ?? '', 'category');
+            if ($cats) {
+                wp_set_post_categories($post_id, $cats, true);
+                $changed[] = 'categories';
+            }
+            if (self::str($c, 'tags') !== '') {
+                wp_set_post_tags($post_id, self::str($c, 'tags'), true);
+                $changed[] = 'tags';
+            }
+        }
+        return ['post_id' => $post_id, 'changed' => $changed, 'url' => (string) get_permalink($post_id)];
+    }
+
+    private function step_set_thumbnail(array $c)
+    {
+        $post_id = absint($c['post_id'] ?? 0);
+        $post = $post_id ? get_post($post_id) : null;
+        if (!$post) return new WP_Error('no_post', 'Post or product ' . $post_id . ' not found.');
+        if (!empty($c['only_if_missing']) && get_post_thumbnail_id($post_id)) {
+            return ['post_id' => $post_id, 'attachment_id' => (int) get_post_thumbnail_id($post_id), 'skipped' => true];
+        }
+
+        $attachment_id = absint($c['attachment_id'] ?? 0);
+        $source = (string) ($c['source'] ?? '');
+        if (!$attachment_id && self::str($c, 'image_url') !== '') {
+            $attachment_id = $this->sideload(self::str($c, 'image_url'), $post->post_title);
+            if (is_wp_error($attachment_id)) return $attachment_id;
+        }
+        if (!$attachment_id && $source === 'media_search') {
+            $found = get_posts([
+                'post_type' => 'attachment', 'post_mime_type' => 'image', 'post_status' => 'inherit', 'numberposts' => 1,
+                's' => self::str($c, 'search') ?: $post->post_title, 'fields' => 'ids',
+            ]);
+            $attachment_id = (int) ($found[0] ?? 0);
+            if (!$attachment_id) return new WP_Error('no_image', 'No media library image matches "' . (self::str($c, 'search') ?: $post->post_title) . '".');
+        }
+        if (!$attachment_id && $source === 'content_image') {
+            if (preg_match('/<img[^>]+src=["\']([^"\']+)["\']/i', (string) $post->post_content, $m)) {
+                $attachment_id = attachment_url_to_postid($m[1]) ?: $this->sideload($m[1], $post->post_title);
+                if (is_wp_error($attachment_id)) return $attachment_id;
+            }
+        }
+        if (!$attachment_id && $source === 'product_gallery' && $post->post_type === 'cmb_product') {
+            global $wpdb;
+            $gallery = json_decode((string) $wpdb->get_var($wpdb->prepare("SELECT gallery FROM {$wpdb->prefix}cstore_products WHERE product_id = %d", $post_id)), true);
+            $first = is_array($gallery) ? reset($gallery) : null;
+            $attachment_id = absint(is_array($first) ? ($first['id'] ?? 0) : $first);
+        }
+        if (!$attachment_id || !wp_attachment_is_image($attachment_id)) return new WP_Error('no_image', 'No image to set as the thumbnail.');
+        set_post_thumbnail($post_id, $attachment_id);
+        return ['post_id' => $post_id, 'attachment_id' => $attachment_id, 'url' => (string) wp_get_attachment_url($attachment_id)];
+    }
+
+    private function sideload($url, $title)
+    {
+        $url = esc_url_raw($url);
+        if (!$url) return new WP_Error('bad_url', 'The image URL is not valid.');
+        $res = wp_safe_remote_get($url, ['timeout' => 60, 'limit_response_size' => 15 * 1024 * 1024]);
+        if (is_wp_error($res)) return new WP_Error('download_failed', 'Could not download the image: ' . $res->get_error_message());
+        if (wp_remote_retrieve_response_code($res) >= 400) return new WP_Error('download_failed', 'The image URL answered ' . wp_remote_retrieve_response_code($res));
+        return $this->save_image_bytes(wp_remote_retrieve_body($res), (string) wp_remote_retrieve_header($res, 'content-type'), $title, $title);
+    }
+
+    private function step_product_seo(array $c)
+    {
+        global $wpdb;
+        $product_id = absint($c['product_id'] ?? 0);
+        if (!$product_id || get_post_type($product_id) !== 'cmb_product') return new WP_Error('no_product', 'Product ' . $product_id . ' not found.');
+        $pt = $wpdb->prefix . 'cstore_products';
+        $current = json_decode((string) $wpdb->get_var($wpdb->prepare("SELECT seo FROM $pt WHERE product_id = %d", $product_id)), true);
+        $seo = is_array($current) ? $current : [];
+        $only_empty = !empty($c['only_if_empty']);
+        foreach (['title', 'description'] as $k) {
+            $v = self::str($c, $k);
+            if ($v === '' || ($only_empty && !empty($seo[$k]))) continue;
+            $seo[$k] = $v;
+        }
+        $clean = ComboStoreProduct::sanitize_seo($seo);
+        $wpdb->update($pt, ['seo' => self::json($clean)], ['product_id' => $product_id]);
+        if ($wpdb->last_error) return new WP_Error('db_error', 'Could not save the product SEO.');
+        return ['product_id' => $product_id, 'seo' => $clean];
+    }
+
+    /* ---- Orders --------------------------------------------------- */
+
+    private function step_assign_order(array $c)
+    {
+        global $wpdb;
+        $ot = $wpdb->prefix . 'cstore_orders';
+        $order_id = absint($c['order_id'] ?? 0);
+        $raw = $order_id ? $wpdb->get_row($wpdb->prepare("SELECT id, assign_to FROM $ot WHERE id = %d", $order_id)) : null;
+        if (!$raw) return new WP_Error('no_order', 'Order ' . $order_id . ' not found.');
+
+        $list = json_decode((string) $raw->assign_to, true);
+        if (!is_array($list)) $list = [];
+        if (!empty($c['skip_if_assigned']) && $list) return ['order_id' => $order_id, 'assign_to' => $list, 'skipped' => true];
+
+        $pool = self::id_list($c['user_ids'] ?? '');
+        if (!$pool) {
+            $pool = array_map('intval', get_users(['role' => 'store_manager', 'fields' => 'ID', 'orderby' => 'ID']));
+        }
+        $pool = array_values(array_filter($pool, function ($id) {
+            return (bool) get_userdata($id);
+        }));
+        if (!$pool) return new WP_Error('no_staff', 'No staff to assign to - add store managers or pick users.');
+
+        $mode = in_array($c['mode'] ?? '', ['round_robin', 'least_busy', 'random', 'first'], true) ? $c['mode'] : 'round_robin';
+        if ($mode === 'first') {
+            $pick = $pool[0];
+        } elseif ($mode === 'random') {
+            $pick = $pool[array_rand($pool)];
+        } elseif ($mode === 'least_busy') {
+            $open = ['pending', 'processing', 'on-hold', 'confirmed', 'packed', 'shipped'];
+            $best = null;
+            foreach ($pool as $uid) {
+                $count = (int) $wpdb->get_var($wpdb->prepare(
+                    "SELECT COUNT(*) FROM $ot WHERE status IN ('" . implode("','", array_map('esc_sql', $open)) . "') AND JSON_VALID(assign_to) AND (JSON_CONTAINS(assign_to, %s) OR JSON_CONTAINS(assign_to, %s))",
+                    wp_json_encode(['id' => $uid]),
+                    wp_json_encode(['id' => (string) $uid])
+                ));
+                if ($best === null || $count < $best[1]) $best = [$uid, $count];
+            }
+            $pick = $best[0];
+        } else {
+            $key = 'combo_store_automation_rr_' . md5(implode(',', $pool));
+            $last = (int) get_option($key, -1);
+            $next = ($last + 1) % count($pool);
+            update_option($key, $next, false);
+            $pick = $pool[$next];
+        }
+
+        $user = get_userdata($pick);
+        if (!empty($c['replace'])) $list = [];
+        $list = array_values(array_filter($list, function ($e) use ($pick) {
+            return is_array($e) && (int) ($e['id'] ?? 0) !== (int) $pick;
+        }));
+        $list[] = ['id' => (int) $pick, 'name' => $user->display_name];
+        $wpdb->update($ot, ['assign_to' => wp_json_encode($list)], ['id' => $order_id], ['%s'], ['%d']);
+
+        if (!empty($c['note'])) {
+            (new ComboStoreOrders())->add_order_note(['order_id' => $order_id, 'note' => sanitize_text_field('Assigned to ' . $user->display_name . ' by automation'), 'author' => 'Automation']);
+        }
+        return ['order_id' => $order_id, 'assigned_user_id' => (int) $pick, 'assigned_name' => (string) $user->display_name, 'assigned_email' => (string) $user->user_email, 'assign_to' => $list];
+    }
+
+    private function step_update_order(array $c)
+    {
+        global $wpdb;
+        $order_id = absint($c['order_id'] ?? 0);
+        $current = $order_id ? $wpdb->get_var($wpdb->prepare("SELECT status FROM {$wpdb->prefix}cstore_orders WHERE id = %d", $order_id)) : null;
+        if ($current === null) return new WP_Error('no_order', 'Order ' . $order_id . ' not found.');
+        $orders = new ComboStoreOrders();
+        $out = ['order_id' => $order_id, 'old_status' => (string) $current];
+        $status = sanitize_key(self::str($c, 'status'));
+        if ($status !== '' && $status !== $current) {
+            $orders->update_order(['id' => $order_id, 'status' => $status]);
+            $out['status'] = $status;
+        }
+        $note = sanitize_textarea_field(self::str($c, 'note'));
+        if ($note !== '') {
+            $orders->add_order_note(['order_id' => $order_id, 'note' => $note, 'author' => 'Automation']);
+            $out['note'] = $note;
+        }
+        return $out;
+    }
+
+    /* ---- Contacts and messages ------------------------------------ */
+
+    private function step_add_contact(array $c)
+    {
+        $marketing = ComboStoreMarketing::$instance ?? null;
+        if (!$marketing) return new WP_Error('no_marketing', 'The Marketing module is not loaded.');
+        $email = sanitize_email(self::str($c, 'email'));
+        $phone = self::str($c, 'phone');
+        if (!$email && !$phone) return new WP_Error('no_contact', 'Neither an email address nor a phone number was given.');
+        $tags = array_values(array_filter(array_map('trim', explode(',', self::str($c, 'tags')))));
+        $res = $marketing->upsert_contact([
+            'email'      => $email,
+            'phone'      => $phone,
+            'first_name' => self::str($c, 'first_name'),
+            'last_name'  => self::str($c, 'last_name'),
+            'tags'       => $tags,
+        ], [
+            'list_ids' => self::id_list($c['list_ids'] ?? ''),
+            'overwrite' => false,
+            'source' => 'automation',
+            'new_email_status' => ($c['email_status'] ?? '') === 'pending' ? 'pending' : (($c['email_status'] ?? '') === 'none' ? 'none' : 'subscribed'),
+        ]);
+        if (is_wp_error($res)) return $res;
+        return ['contact_id' => (int) $res[0], 'result' => (string) $res[1], 'email' => $email];
+    }
+
+    private function step_send_email(array $c)
+    {
+        $to = array_values(array_filter(array_map('sanitize_email', preg_split('/[\s,;]+/', self::str($c, 'to')))));
+        if (!$to) return new WP_Error('no_to', 'No valid "to" address.');
+        $subject = sanitize_text_field(self::str($c, 'subject')) ?: get_bloginfo('name');
+        $body = self::str($c, 'body');
+        $is_html = ($c['format'] ?? 'html') === 'html';
+        $headers = [$is_html ? 'Content-Type: text/html; charset=UTF-8' : 'Content-Type: text/plain; charset=UTF-8'];
+        $reply = sanitize_email(self::str($c, 'reply_to'));
+        if ($reply) $headers[] = 'Reply-To: ' . $reply;
+        $sent = wp_mail($to, $subject, $is_html ? wpautop($this->clean_html($body)) : wp_strip_all_tags($body), $headers);
+        if (!$sent) return new WP_Error('mail_failed', 'wp_mail could not send the email - check Settings -> SMTP.');
+        return ['to' => implode(', ', $to), 'subject' => $subject, 'sent' => true];
+    }
+
+    private function step_http_request(array $c)
+    {
+        $url = esc_url_raw(self::str($c, 'url'));
+        if (!$url || !preg_match('#^https?://#i', $url)) return new WP_Error('bad_url', 'The URL must start with http:// or https://');
+        $method = in_array(strtoupper($c['method'] ?? 'POST'), ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'], true) ? strtoupper($c['method'] ?? 'POST') : 'POST';
+        $headers = [];
+        foreach (preg_split('/\r?\n/', self::str($c, 'headers')) as $line) {
+            if (strpos($line, ':') === false) continue;
+            [$k, $v] = array_map('trim', explode(':', $line, 2));
+            if ($k !== '') $headers[$k] = $v;
+        }
+        $body = self::str($c, 'body');
+        if ($body !== '' && !isset($headers['Content-Type'])) {
+            $headers['Content-Type'] = json_decode($body) !== null ? 'application/json' : 'text/plain';
+        }
+        $res = wp_safe_remote_request($url, [
+            'method'  => $method,
+            'timeout' => 30,
+            'headers' => $headers,
+            'body'    => $method === 'GET' ? null : $body,
+            'limit_response_size' => 1024 * 1024,
+        ]);
+        if (is_wp_error($res)) return new WP_Error('http_failed', $res->get_error_message());
+        $code = (int) wp_remote_retrieve_response_code($res);
+        $text = (string) wp_remote_retrieve_body($res);
+        if ($code >= 400 && empty($c['allow_errors'])) return new WP_Error('http_status', 'The URL answered ' . $code . ': ' . mb_substr(wp_strip_all_tags($text), 0, 300));
+        $json = json_decode($text, true);
+        return ['status' => $code, 'body' => mb_substr($text, 0, 100000), 'json' => is_array($json) ? $json : new \stdClass()];
+    }
+
+    /* ---- Flow ----------------------------------------------------- */
+
+    private function step_condition(array $c)
+    {
+        $rules = is_array($c['rules'] ?? null) && $c['rules'] ? $c['rules'] : [['left' => $c['left'] ?? '', 'operator' => $c['operator'] ?? 'equals', 'right' => $c['right'] ?? '']];
+        $match_all = ($c['match'] ?? 'all') !== 'any';
+        $results = [];
+        foreach ($rules as $rule) {
+            if (!is_array($rule)) continue;
+            $results[] = $this->compare($rule['left'] ?? '', (string) ($rule['operator'] ?? 'equals'), $rule['right'] ?? '');
+        }
+        $passed = $results ? ($match_all ? !in_array(false, $results, true) : in_array(true, $results, true)) : true;
+        $out = ['passed' => $passed, 'results' => $results];
+        if (!$passed) $out['_control'] = 'stop';
+        return $out;
+    }
+
+    private function compare($left, $op, $right)
+    {
+        $l = is_array($left) ? self::json($left) : trim((string) $left);
+        $r = is_array($right) ? self::json($right) : trim((string) $right);
+        switch ($op) {
+            case 'equals':        return strcasecmp($l, $r) === 0;
+            case 'not_equals':    return strcasecmp($l, $r) !== 0;
+            case 'contains':      return $r !== '' && stripos($l, $r) !== false;
+            case 'not_contains':  return $r === '' || stripos($l, $r) === false;
+            case 'starts_with':   return $r !== '' && stripos($l, $r) === 0;
+            case 'gt':            return is_numeric($l) && is_numeric($r) && (float) $l > (float) $r;
+            case 'gte':           return is_numeric($l) && is_numeric($r) && (float) $l >= (float) $r;
+            case 'lt':            return is_numeric($l) && is_numeric($r) && (float) $l < (float) $r;
+            case 'lte':           return is_numeric($l) && is_numeric($r) && (float) $l <= (float) $r;
+            case 'empty':         return $l === '' || $l === '[]' || $l === '{}' || $l === '0';
+            case 'not_empty':     return !($l === '' || $l === '[]' || $l === '{}' || $l === '0');
+            case 'in_list':       return in_array(mb_strtolower($l), array_map('trim', explode(',', mb_strtolower($r))), true);
+            case 'matches':       return @preg_match('/' . str_replace('/', '\/', $r) . '/i', $l) === 1;
+        }
+        return false;
+    }
+
+    private function step_delay(array $c)
+    {
+        $amount = max(1, absint($c['amount'] ?? 1));
+        $unit = in_array($c['unit'] ?? '', ['minutes', 'hours', 'days'], true) ? $c['unit'] : 'minutes';
+        $seconds = $amount * ['minutes' => 60, 'hours' => HOUR_IN_SECONDS, 'days' => DAY_IN_SECONDS][$unit];
+        $until = gmdate('Y-m-d H:i:s', current_time('timestamp') + min($seconds, 30 * DAY_IN_SECONDS));
+        return ['wait_until' => $until, '_control' => ['wait_until' => $until]];
+    }
+}

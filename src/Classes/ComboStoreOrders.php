@@ -22,6 +22,21 @@ class ComboStoreOrders
     public function __construct() {}
 
     /**
+     * The store currency code saved in Settings > Store Details
+     * (combo_store_settings currency.code), or BDT when none is saved - the
+     * same default the storefront applies.
+     */
+    public static function store_currency_code()
+    {
+        $settings = get_option('combo_store_settings', []);
+        if (is_array($settings) && isset($settings['settings']) && is_array($settings['settings'])) {
+            $settings = $settings['settings'];
+        }
+        $code = is_array($settings) && isset($settings['currency']['code']) ? strtoupper(trim((string) $settings['currency']['code'])) : '';
+        return preg_match('/^[A-Z]{3}$/', $code) ? $code : 'BDT';
+    }
+
+    /**
      * $context is what the server knows about the request, never the body:
      * customer_ip => { ip, country, source, user_agent, recorded_at }, saved
      * under meta.customer_ip. Any customer_ip in $params['meta'] is dropped.
@@ -38,7 +53,7 @@ class ComboStoreOrders
 
         $order_note          = isset($params['order_note']) ? sanitize_text_field($params['order_note']) : '';
         $status          = isset($params['status']) ? sanitize_text_field($params['status']) : 'pending';
-        $currency        = isset($params['currency']) ? sanitize_text_field($params['currency']) : 'BDT';
+        $currency        = !empty($params['currency']) ? strtoupper(sanitize_text_field($params['currency'])) : self::store_currency_code();
         $total_amount    = isset($params['total_amount']) ? floatval($params['total_amount']) : 0.00;
         $subtotal_amount = isset($params['subtotal_amount']) ? floatval($params['subtotal_amount']) : 0.00;
         $discount_amount = isset($params['discount_amount']) ? floatval($params['discount_amount']) : 0.00;
@@ -353,6 +368,65 @@ class ComboStoreOrders
 
         return $orderRow;
     }
+    /**
+     * The Orders search (`keyword`) as a prepared WHERE condition on the
+     * orders table (unqualified columns), or '' for an empty search. Also
+     * used by get_deliveries to find a delivery by its order.
+     *
+     * Matches the customer's IP (meta.customer_ip.ip, whole or its start,
+     * e.g. "41.63."), the order number ("87" or "#87"), the billing/shipping
+     * name, phone, email, address or city, phones digits-only, and the
+     * customer's account (ComboStoreUserSearch: login, email, profile names,
+     * phones and addresses).
+     */
+    public static function keyword_where($keyword)
+    {
+        global $wpdb;
+
+        $keyword = trim(sanitize_text_field((string) $keyword));
+        if ($keyword === '') return '';
+        $keyword = substr($keyword, 0, 100);
+
+        $like     = '%' . $wpdb->esc_like($keyword) . '%';
+        $ip_start = $wpdb->esc_like($keyword) . '%';
+
+        /* JSON_VALID first: older rows hold "Array" or "null" in meta. */
+        $or = [
+            $wpdb->prepare("(CASE WHEN JSON_VALID(meta) THEN JSON_UNQUOTE(JSON_EXTRACT(meta, '$.customer_ip.ip')) END) LIKE %s", $ip_start),
+        ];
+        foreach (['billing_name', 'billing_phone', 'billing_email', 'billing_address', 'billing_city', 'shipping_name', 'shipping_phone', 'shipping_address', 'shipping_city'] as $col) {
+            $or[] = $wpdb->prepare("$col LIKE %s", $like);
+        }
+
+        /*
+            Phones are typed and stored in many shapes (+880 1712-345678,
+            01712345678), so compare digits only. A long number keeps its
+            last 10 digits, which ignores the country code / leading 0.
+        */
+        $digits = preg_replace('/\D+/', '', $keyword);
+        if (strlen($digits) >= 4 && preg_match('/^[\d\s()+\-.]+$/', $keyword)) {
+            if (strlen($digits) >= 11) {
+                $digits = substr($digits, -10);
+            }
+            $digits_like = '%' . $wpdb->esc_like($digits) . '%';
+            foreach (['billing_phone', 'shipping_phone'] as $col) {
+                $or[] = $wpdb->prepare("REPLACE(REPLACE(REPLACE(REPLACE(REPLACE($col,' ',''),'-',''),'+',''),'(',''),')','') LIKE %s", $digits_like);
+            }
+        }
+
+        /* The customer's account, as on the Customers and Users search. */
+        $user_where = ComboStoreUserSearch::where_clause($keyword);
+        if ($user_where !== '') {
+            $or[] = "(userid > 0 AND userid IN (SELECT ID FROM {$wpdb->users} WHERE $user_where))";
+        }
+
+        if (preg_match('/^#?(\d+)$/', $keyword, $m)) {
+            $or[] = $wpdb->prepare("id = %d", (int) $m[1]);
+        }
+
+        return '(' . implode(' OR ', $or) . ')';
+    }
+
     function get_orders($prams)
     {
 
@@ -388,36 +462,9 @@ class ComboStoreOrders
 
         $page = ($page == 0) ? 1 : $page;
 
-        /*
-            The list's search box (`keyword`), for staff: the customer's IP
-            (meta.customer_ip.ip, whole or its start, e.g. "41.63."), the order
-            number ("87" or "#87"), or the billing name, phone or email.
-        */
-        $keyword_where  = '';
+        /* The list's search box (`keyword`): see keyword_where(). Already prepared. */
+        $keyword_where  = self::keyword_where($prams['keyword'] ?? '');
         $keyword_params = [];
-        $keyword = isset($prams['keyword']) ? trim(sanitize_text_field((string) $prams['keyword'])) : '';
-        if ($keyword !== '') {
-            global $wpdb;
-            $keyword  = substr($keyword, 0, 100);
-            $like     = '%' . $wpdb->esc_like($keyword) . '%';
-            $ip_start = $wpdb->esc_like($keyword) . '%';
-
-            /* JSON_VALID first: older rows hold "Array" or "null" in meta. */
-            $or = [
-                "(CASE WHEN JSON_VALID(meta) THEN JSON_UNQUOTE(JSON_EXTRACT(meta, '$.customer_ip.ip')) END) LIKE %s",
-                "billing_name LIKE %s",
-                "billing_phone LIKE %s",
-                "billing_email LIKE %s",
-            ];
-            $keyword_params = [$ip_start, $like, $like, $like];
-
-            if (preg_match('/^#?(\d+)$/', $keyword, $m)) {
-                $or[] = "id = %d";
-                $keyword_params[] = (int) $m[1];
-            }
-
-            $keyword_where = '(' . implode(' OR ', $or) . ')';
-        }
 
 
         global $wpdb;

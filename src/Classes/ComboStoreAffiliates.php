@@ -2194,12 +2194,8 @@ class ComboStoreAffiliates
             'paged'       => $paged,
             'count_total' => true,
         ];
-        if ($keyword !== '') {
-            $args['search']         = '*' . $keyword . '*';
-            $args['search_columns'] = ['user_login', 'user_email', 'display_name'];
-        }
-
-        $query = new \WP_User_Query($args);
+        /* Name, phone, billing details, address, username or email, as on the Users screens. */
+        $query = ComboStoreUserSearch::query($args, $keyword);
         $total = (int) $query->get_total();
 
         $pending = (int) (new \WP_User_Query([

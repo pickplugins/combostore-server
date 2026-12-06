@@ -33,8 +33,9 @@ class ComboStoreCrons
             }
         });
         // add_action('run_update_product_description', [$this, 'run_update_product_description_gemini']);
-        // add_action('run_update_blog_description', [$this, 'run_update_blog_description_gemini']);
+        add_action('run_update_blog_description', [$this, 'run_update_blog_description_gemini']);
         // add_action('run_update_blog_slug', [$this, 'run_update_blog_slug']);
+        add_shortcode('run_update_blog_description_gemini', [$this, 'run_update_blog_description_gemini']);
     }
 
     function cstore_subscription_renewals()
@@ -258,10 +259,10 @@ class ComboStoreCrons
                 }
 
                 $promptText = "Please translate following blog title to English for seo optimized post slug
-'$post_title'
+                    '$post_title'
 
-do not add any other text.
-";
+                    do not add any other text.
+                    ";
 
 
 
@@ -437,20 +438,20 @@ do not add any other text.
 
                 $promptText = "Write a long-form, SEO-optimized blog in Bangla for parents of babies, toddlers, and young kids. The blog will be published on a kids store website.
 
-👉 Blog Title / Topic: $post_title
+                    👉 Blog Title / Topic: $post_title
 
-Instructions:
+                    Instructions:
 
-AI should automatically generate relevant SEO keywords based on the above topic and naturally integrate them into the content, please do not keep keywords list in content.
-Start with an engaging introduction that highlights why the topic matters for parents.
-Organize the blog with H2 and H3 subheadings related to the topic.
-Provide practical parenting tips, bullet points, checklists, or age-wise guidance where applicable.
-Keep the tone warm, supportive, and conversational in Bangla.
-Blend expert insights + relatable real-life parenting examples.
-End with a call-to-action linking to the kids store products or reminding parents about healthier alternatives (toys, books, child care essentials, etc.).
-Do not include meta description (we will add later).
-Please do not add any other text and reference.
-";
+                    AI should automatically generate relevant SEO keywords based on the above topic and naturally integrate them into the content, please do not keep keywords list in content.
+                    Start with an engaging introduction that highlights why the topic matters for parents.
+                    Organize the blog with H2 and H3 subheadings related to the topic.
+                    Provide practical parenting tips, bullet points, checklists, or age-wise guidance where applicable.
+                    Keep the tone warm, supportive, and conversational in Bangla.
+                    Blend expert insights + relatable real-life parenting examples.
+                    End with a call-to-action linking to the kids store products or reminding parents about healthier alternatives (toys, books, child care essentials, etc.).
+                    Do not include meta description (we will add later).
+                    Please do not add any other text and reference.
+                    ";
 
 
 
