@@ -3,7 +3,7 @@
 Plugin Name: Combo Store - Server
 Plugin URI: http://pickplugins.com/items/woocommerce-product-slider-for-wordpress/
 Description: combo-store
-Version: 1.0.13
+Version: 1.0.14
 Author: PickPlugins
 Text Domain: combostore-server
 Author URI: http://pickplugins.com
@@ -18,7 +18,7 @@ define('combo_store_plugin_url', plugins_url('/', __FILE__));
 define('combo_store_plugin_dir', plugin_dir_path(__FILE__));
 define('combo_store_plugin_file', __FILE__);
 define('combo_store_plugin_name', 'Combo Store');
-define('combo_store_plugin_version', '1.0.13');
+define('combo_store_plugin_version', '1.0.1');
 // define('JWT_AUTH_SECRET_KEY', '');
 
 if (file_exists(__DIR__ . '/vendor/autoload.php')) {
@@ -134,6 +134,11 @@ if (class_exists('ComboStore\Classes\ComboStoreEnglishSlugs')) {
 /* Storefront AI chat history (combo-store/v2/save_ai_chat, *ai_chat*). */
 if (class_exists('ComboStore\Classes\ComboStoreAiChats')) {
     new ComboStore\Classes\ComboStoreAiChats();
+}
+
+/* Best-seller / bought-together rankings for the storefront AI chat (get_bestseller_ids, get_bought_together_ids; API key only). */
+if (class_exists('ComboStore\Classes\ComboStoreBestSellers')) {
+    new ComboStore\Classes\ComboStoreBestSellers();
 }
 
 /* Automation: n8n-style workflows - triggers, AI / post / order / contact steps, run queue (combo-store/v2/*automation*). */
