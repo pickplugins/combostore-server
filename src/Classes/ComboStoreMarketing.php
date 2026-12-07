@@ -1524,7 +1524,7 @@ class ComboStoreMarketing
             if ($c->channel === 'call') return null;
             if ($c->channel === 'voice') return ComboStoreVoice::$instance ? ComboStoreVoice::$instance->broadcast_problem($c) : 'Voice calls are not available.';
             if (trim((string) $c->body) === '') return 'The SMS has no text.';
-            $provider = $this->setting('sms.provider', '');
+            $provider = $this->sms_provider();
             if (!$provider) return 'Choose an SMS provider in Marketing settings first.';
         }
         return null;
@@ -1808,7 +1808,7 @@ class ComboStoreMarketing
             'automations' => $this->automations_summary(),
             'configured' => [
                 'email' => $this->mailer_problem() === '',
-                'sms' => (bool) $this->setting('sms.provider', ''),
+                'sms' => (bool) $this->sms_provider(),
                 'whatsapp' => $this->setting('whatsapp.phone_number_id', '') !== '' && $this->setting('whatsapp.access_token', '') !== '',
             ],
         ]);
@@ -2357,10 +2357,44 @@ class ComboStoreMarketing
         }
     }
 
+    /** The bulksmsbd.net key and sender ID saved in Settings › API keys (combo_store_settings), if any. */
+    private function global_bulksmsbd()
+    {
+        $g = get_option('combo_store_settings');
+        $b = is_array($g) ? ($g['apiKeys']['bulksmsbd'] ?? []) : [];
+        return [
+            'key' => trim((string) ($b['key'] ?? '')),
+            'senderid' => trim((string) ($b['senderid'] ?? '')),
+        ];
+    }
+
+    /**
+     * Marketing settings plus the Settings › API keys bulksmsbd.net key as a fallback:
+     * with no SMS provider chosen here (or BulkSMSBD chosen with no key/sender), that key is used.
+     */
+    private function sms_settings()
+    {
+        $s = $this->merged_settings();
+        $g = $this->global_bulksmsbd();
+        if ($g['key'] === '') return $s;
+        if ($s['sms']['provider'] === '') $s['sms']['provider'] = 'bulksmsbd';
+        if ($s['sms']['provider'] === 'bulksmsbd') {
+            if ($s['bulksmsbd']['api_key'] === '') $s['bulksmsbd']['api_key'] = $g['key'];
+            if ($s['sms']['sender_id'] === '') $s['sms']['sender_id'] = $g['senderid'];
+        }
+        return $s;
+    }
+
+    /** The SMS provider campaigns will use, '' when none is set up. */
+    private function sms_provider()
+    {
+        return (string) $this->sms_settings()['sms']['provider'];
+    }
+
     /** Answers ['ok' => bool, 'error' => string, 'ref' => provider id]. */
     private function send_sms_message($c, $contact, $to, $is_test = false)
     {
-        $s = $this->merged_settings();
+        $s = $this->sms_settings();
         $text = $this->render_sms($c, $contact);
         $sender = $s['sms']['sender_id'];
 

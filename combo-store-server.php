@@ -3,7 +3,7 @@
 Plugin Name: Combo Store - Server
 Plugin URI: http://pickplugins.com/items/woocommerce-product-slider-for-wordpress/
 Description: combo-store
-Version: 1.0.14
+Version: 1.0.15
 Author: PickPlugins
 Text Domain: combostore-server
 Author URI: http://pickplugins.com
@@ -18,7 +18,7 @@ define('combo_store_plugin_url', plugins_url('/', __FILE__));
 define('combo_store_plugin_dir', plugin_dir_path(__FILE__));
 define('combo_store_plugin_file', __FILE__);
 define('combo_store_plugin_name', 'Combo Store');
-define('combo_store_plugin_version', '1.0.1');
+define('combo_store_plugin_version', '1.0.15');
 // define('JWT_AUTH_SECRET_KEY', '');
 
 if (file_exists(__DIR__ . '/vendor/autoload.php')) {
@@ -189,6 +189,11 @@ if (class_exists('ComboStore\Classes\ComboStoreRecaptcha')) {
 /* A password change ends that user's existing sign-ins (JWT and cookie). */
 if (class_exists('ComboStore\Classes\ComboStoreTokenRevocation')) {
     new ComboStore\Classes\ComboStoreTokenRevocation();
+}
+
+/* ComboStore's own license: public activate/check routes (issuer) and Settings > License (client), combo-store/v2/*license*. */
+if (class_exists('ComboStore\Classes\ComboStoreLicenseApi')) {
+    new ComboStore\Classes\ComboStoreLicenseApi();
 }
 
 /* Settings > Roles & Permissions: refuses a section's staff routes to a role it was taken from. */

@@ -41,7 +41,14 @@ use Firebase\JWT\Key;
  *   get_automations, get_automation, save_automation, delete_automation,
  *   set_automation_status, run_automation, get_automation_runs,
  *   get_automation_run, delete_automation_runs, get_automation_meta,
- *   automation_webhook (public, GET or POST, ?key= the workflow's secret).
+ *   automation_webhook (public, GET or POST, ?key= the workflow's secret),
+ *   ticket_ai_draft (support staff: get / generate / discard a ticket's AI
+ *   reply draft; save_instructions for administrators and store managers).
+ *
+ * Support tickets: ticket_created and ticket_replied (a customer's reply,
+ * never staff's) triggers and the reply_ticket step, which posts a reply as a
+ * staff user or keeps it as a draft (post meta _cstore_ai_draft) that the
+ * ticket screen offers staff to edit and send.
  */
 class ComboStoreAutomation
 {
@@ -57,16 +64,26 @@ class ComboStoreAutomation
         'order_created', 'order_status_changed', 'order_updated',
         'form_submitted', 'storefront_event', 'popup_event',
         'contact_subscribed', 'low_stock', 'post_published', 'delivery_status_changed',
+        'ticket_created', 'ticket_replied',
     ];
 
     const STEPS = [
         'ai_text', 'ai_image', 'find_posts', 'create_post', 'update_post', 'set_thumbnail',
         'product_seo', 'assign_order', 'update_order', 'add_contact', 'send_email',
-        'http_request', 'condition', 'delay',
+        'http_request', 'condition', 'delay', 'reply_ticket',
     ];
 
     /* Triggers that a visitor can fire, so they get a per-hour cap by default. */
-    const PUBLIC_TRIGGERS = ['storefront_event', 'popup_event', 'form_submitted', 'webhook', 'contact_subscribed'];
+    const PUBLIC_TRIGGERS = ['storefront_event', 'popup_event', 'form_submitted', 'webhook', 'contact_subscribed', 'ticket_created', 'ticket_replied'];
+
+    /* Who counts as support staff on a ticket - the same list as ComboStoreRest::is_ticket_staff. */
+    const TICKET_STAFF_ROLES = ['administrator', 'support_agent', 'shop_manager', 'store_manager'];
+    /* An AI reply waiting for staff review (reply_ticket "draft" mode, or Draft with AI on the ticket). */
+    const TICKET_DRAFT_META = '_cstore_ai_draft';
+    /* Settings > Support AI: store facts and tone for AI ticket replies ({{site.support_instructions}}). */
+    const TICKET_AI_OPTION = 'combo_store_ticket_ai';
+    /* Tickets created in this request; their trigger fires at shutdown, after submit_ticket saved meta and terms. */
+    private static $pending_tickets = [];
     const DEFAULT_MAX_PER_HOUR = 200;
 
     const MAX_STEPS = 30;
@@ -87,6 +104,8 @@ class ComboStoreAutomation
     /* The run being executed, so hooks its steps fire know how deep they are. */
     private static $depth = 0;
     private static $current_automation = 0;
+    /* A "Run now" test run: reply_ticket saves a draft instead of answering a real customer. */
+    private $running_sample = false;
 
     public function __construct()
     {
@@ -108,6 +127,8 @@ class ComboStoreAutomation
         add_action('combo_store_low_stock', array($this, 'on_low_stock'), 20);
         add_action('transition_post_status', array($this, 'on_post_status'), 20, 3);
         add_action('cstore_delivery_status_changed', array($this, 'on_delivery_status'), 20, 3);
+        add_action('transition_post_status', array($this, 'on_ticket_status'), 20, 3);
+        add_action('wp_insert_comment', array($this, 'on_ticket_comment'), 20, 2);
     }
 
     public function register_routes()
@@ -115,6 +136,7 @@ class ComboStoreAutomation
         foreach ([
             'get_automations', 'get_automation', 'save_automation', 'delete_automation', 'set_automation_status',
             'run_automation', 'get_automation_runs', 'get_automation_run', 'delete_automation_runs', 'get_automation_meta',
+            'ticket_ai_draft',
         ] as $route) {
             register_rest_route('combo-store/v2', '/' . $route, array(
                 'methods'  => 'POST',
@@ -988,6 +1010,183 @@ class ComboStoreAutomation
         });
     }
 
+    /* ---- Support tickets ------------------------------------------ */
+
+    private static function is_ticket_staff_id($user_id)
+    {
+        $user = $user_id ? get_userdata((int) $user_id) : null;
+        return $user && (bool) array_intersect(self::TICKET_STAFF_ROLES, (array) $user->roles);
+    }
+
+    /** A new ticket (storefront form or dashboard). Fired at shutdown so its meta and categories are saved. */
+    public function on_ticket_status($new, $old, $post)
+    {
+        if ($old !== 'new' || !is_object($post) || $post->post_type !== 'ticket') return;
+        if (in_array($new, ['auto-draft', 'trash', 'inherit'], true)) return;
+        if (!$this->trigger_in_use('ticket_created')) return;
+        if (!self::$pending_tickets) add_action('shutdown', array($this, 'fire_pending_tickets'), 1);
+        self::$pending_tickets[(int) $post->ID] = true;
+    }
+
+    public function fire_pending_tickets()
+    {
+        $ids = array_keys(self::$pending_tickets);
+        self::$pending_tickets = [];
+        foreach ($ids as $id) {
+            $ticket = $this->ticket_data($id);
+            if (!$ticket) continue;
+            $this->fire('ticket_created', ['ticket_id' => $id, 'ticket' => $ticket], function ($c) use ($ticket) {
+                return $this->ticket_matches($c, $ticket);
+            });
+        }
+    }
+
+    /** A customer replied on their ticket. Staff replies (and the reply_ticket step's) never fire it. */
+    public function on_ticket_comment($comment_id, $comment)
+    {
+        if (!is_object($comment) || get_post_type((int) $comment->comment_post_ID) !== 'ticket') return;
+        $ticket_id = (int) $comment->comment_post_ID;
+
+        if (self::is_ticket_staff_id((int) $comment->user_id)) {
+            /* Staff answered: an AI draft waiting on the ticket is out of date now. */
+            delete_post_meta($ticket_id, self::TICKET_DRAFT_META);
+            return;
+        }
+        if ((string) $comment->comment_approved !== '1') return;
+        if (!$this->trigger_in_use('ticket_replied')) return;
+
+        $ticket = $this->ticket_data($ticket_id);
+        if (!$ticket) return;
+        $reply = [
+            'id'      => (int) $comment_id,
+            'content' => mb_substr(trim(wp_strip_all_tags((string) $comment->comment_content)), 0, 4000),
+            'author_name'  => (string) $comment->comment_author,
+            'author_email' => (string) $comment->comment_author_email,
+        ];
+        $this->fire('ticket_replied', ['ticket_id' => $ticket_id, 'ticket' => $ticket, 'reply' => $reply], function ($c) use ($ticket) {
+            if (!empty($c['skip_closed']) && $ticket['status'] === 'closed') return false;
+            if (!empty($c['skip_assigned']) && !empty($ticket['assigned_to'])) return false;
+            return $this->ticket_matches($c, $ticket);
+        });
+    }
+
+    private function ticket_matches(array $c, array $ticket)
+    {
+        if (!empty($c['priority']) && (string) $c['priority'] !== (string) $ticket['priority']) return false;
+        if (!empty($c['category'])) {
+            $want = mb_strtolower(trim((string) $c['category']));
+            $names = array_map('mb_strtolower', array_map('trim', explode(',', (string) $ticket['categories'])));
+            if (!in_array($want, $names, true) && stripos((string) $ticket['category_slugs'], $want) === false) return false;
+        }
+        return true;
+    }
+
+    /**
+     * A ticket for {{trigger.ticket.*}} and AI prompts: the customer's message,
+     * the conversation so far as plain text (newest kept when it is long),
+     * the customer's recent orders and the product the ticket is about.
+     */
+    private function ticket_data($ticket_id)
+    {
+        $post = get_post((int) $ticket_id);
+        if (!$post || $post->post_type !== 'ticket') return [];
+
+        $author = $post->post_author ? get_userdata((int) $post->post_author) : null;
+        $terms = get_the_terms($post, 'ticket_cat');
+        $status = (string) get_post_meta($post->ID, 'markedAs', true) ?: 'open';
+        $priority = (string) get_post_meta($post->ID, 'priority', true) ?: '1';
+        $labels = ['1' => 'normal', '10' => 'high', '90' => 'urgent'];
+        $title = trim(wp_strip_all_tags((string) $post->post_title));
+        $message = trim(preg_replace("/\n{3,}/", "\n\n", wp_strip_all_tags(str_replace(['<br>', '<br/>', '<br />', '</p>'], "\n", (string) $post->post_content))));
+        $customer_name = $author ? (string) $author->display_name : 'Customer';
+
+        $comments = get_comments(['post_id' => $post->ID, 'status' => 'approve', 'orderby' => 'comment_ID', 'order' => 'DESC', 'number' => 20]);
+        $comments = array_reverse((array) $comments);
+        $lines = [];
+        $last = null;
+        $last_customer = '';
+        foreach ($comments as $cm) {
+            $staff = self::is_ticket_staff_id((int) $cm->user_id);
+            $text = trim(wp_strip_all_tags((string) $cm->comment_content));
+            if ($text === '') continue;
+            $who = $staff ? 'Support (' . $cm->comment_author . ')' : 'Customer (' . ($cm->comment_author ?: $customer_name) . ')';
+            $lines[] = $who . ' - ' . $cm->comment_date . ":\n" . $text;
+            $last = ['by' => $staff ? 'staff' : 'customer', 'author' => (string) $cm->comment_author, 'content' => $text, 'date' => (string) $cm->comment_date];
+            if (!$staff) $last_customer = $text;
+        }
+        $conversation = 'Customer (' . $customer_name . ') - ' . $post->post_date . ":\n" . $title . "\n" . $message;
+        $replies = implode("\n\n", $lines);
+        if ($replies !== '') $conversation .= "\n\n" . $replies;
+        if (mb_strlen($conversation) > 9000) $conversation = '…' . mb_substr($conversation, -9000);
+
+        $orders_text = '';
+        if ($author) {
+            global $wpdb;
+            $rows = (array) $wpdb->get_results($wpdb->prepare(
+                "SELECT id, status, payment_status, total_amount, currency, created_at FROM {$wpdb->prefix}cstore_orders WHERE userid = %d OR (billing_email <> '' AND billing_email = %s) ORDER BY id DESC LIMIT 5",
+                (int) $author->ID,
+                (string) $author->user_email
+            ), ARRAY_A);
+            $orders_text = implode("\n", array_map(function ($o) {
+                return sprintf('#%d - %s, payment %s, total %s %s, placed %s', $o['id'], $o['status'], $o['payment_status'] ?: '-', $o['total_amount'], $o['currency'], $o['created_at']);
+            }, $rows));
+        }
+        $product_id = absint(get_post_meta($post->ID, 'product_id', true));
+
+        return [
+            'id'             => (int) $post->ID,
+            'title'          => $title,
+            'message'        => mb_substr($message, 0, 6000),
+            'status'         => $status,
+            'priority'       => $priority,
+            'priority_label' => $labels[$priority] ?? $priority,
+            'categories'     => is_array($terms) ? implode(', ', wp_list_pluck($terms, 'name')) : '',
+            'category_slugs' => is_array($terms) ? implode(', ', wp_list_pluck($terms, 'slug')) : '',
+            'date'           => (string) $post->post_date,
+            'customer_id'    => (int) $post->post_author,
+            'customer_name'  => $customer_name,
+            'customer_email' => $author ? (string) $author->user_email : '',
+            'phone'          => (string) get_post_meta($post->ID, 'phone', true),
+            'product_id'     => $product_id,
+            'product_title'  => $product_id ? (string) get_the_title($product_id) : '',
+            'assigned_to'    => (int) get_post_meta($post->ID, 'cstore_assigned_to', true),
+            'reply_count'    => count($lines),
+            'last_reply'     => $last ?: (object) [],
+            'last_customer_message' => $last_customer !== '' ? mb_substr($last_customer, 0, 4000) : mb_substr($message, 0, 4000),
+            'conversation'   => $conversation,
+            'customer_orders' => $orders_text,
+        ];
+    }
+
+    private function ticket_ai_settings()
+    {
+        $opt = get_option(self::TICKET_AI_OPTION, []);
+        return ['instructions' => is_array($opt) ? (string) ($opt['instructions'] ?? '') : ''];
+    }
+
+    /** The prompt "Draft with AI" uses, and that the ticket template copies. */
+    private function ticket_reply_prompt(array $ticket, $extra = '')
+    {
+        $store = get_bloginfo('name');
+        $facts = trim($this->ticket_ai_settings()['instructions']);
+        $system = "You are a friendly, professional customer support agent for the online store \"$store\". "
+            . "Write the next reply to the customer on this support ticket, in the language the customer wrote in. "
+            . "Be concise and specific, answer every question asked, and give clear next steps. "
+            . "Use only the facts below and in the ticket; never invent order details, prices, dates, policies or promises. "
+            . "If you cannot resolve something, say a team member will follow up. "
+            . "Answer with the reply text only - no subject line, no placeholders like [Name], no notes to staff.";
+        if ($facts !== '') $system .= "\n\nStore information and rules:\n" . $facts;
+        if (trim((string) $extra) !== '') $system .= "\n\nExtra instructions for this reply:\n" . trim((string) $extra);
+
+        $prompt = "Ticket #{$ticket['id']} - priority {$ticket['priority_label']}, status {$ticket['status']}"
+            . ($ticket['categories'] !== '' ? ", category {$ticket['categories']}" : '') . ".\n"
+            . ($ticket['product_title'] !== '' ? "Product the ticket is about: {$ticket['product_title']} (ID {$ticket['product_id']}).\n" : '')
+            . ($ticket['customer_orders'] !== '' ? "Customer's recent orders:\n{$ticket['customer_orders']}\n" : '')
+            . "\nConversation so far (oldest first):\n" . $ticket['conversation']
+            . "\n\nWrite the support team's next reply to {$ticket['customer_name']}.";
+        return [$system, $prompt];
+    }
+
     private function post_data($post_id)
     {
         $post = get_post($post_id);
@@ -1059,6 +1258,16 @@ class ComboStoreAutomation
             case 'delivery_status_changed':
                 $d = $wpdb->get_row("SELECT * FROM {$wpdb->prefix}cstore_deliveries ORDER BY id DESC LIMIT 1", ARRAY_A);
                 return ['delivery_id' => (int) ($d['id'] ?? 0), 'delivery' => $d ?: [], 'order_id' => (int) ($d['order_id'] ?? 0), 'new_status' => (string) ($config['to'] ?? 'delivered'), 'old_status' => '', 'sample' => true];
+            case 'ticket_created':
+            case 'ticket_replied':
+                $ids = get_posts(['post_type' => 'ticket', 'post_status' => 'any', 'numberposts' => 1, 'fields' => 'ids']);
+                $tid = (int) ($ids[0] ?? 0);
+                $ticket = $tid ? $this->ticket_data($tid) : [];
+                $data = ['ticket_id' => $tid, 'ticket' => $ticket, 'sample' => true];
+                if ($type === 'ticket_replied') {
+                    $data['reply'] = ['id' => 0, 'content' => (string) ($ticket['last_customer_message'] ?? ''), 'author_name' => (string) ($ticket['customer_name'] ?? ''), 'author_email' => (string) ($ticket['customer_email'] ?? '')];
+                }
+                return $data;
             case 'webhook':
                 return ['body' => ['sample' => true], 'query' => [], 'method' => 'POST', 'sample' => true];
             default:
@@ -1198,7 +1407,12 @@ class ComboStoreAutomation
         $steps = self::decode($automation->steps);
         $context = self::decode($run->context);
         if (!isset($context['steps']) || !is_array($context['steps'])) $context['steps'] = [];
-        $context['site'] = ['name' => get_bloginfo('name'), 'url' => home_url('/'), 'admin_email' => get_option('admin_email')];
+        $context['site'] = [
+            'name' => get_bloginfo('name'),
+            'url' => home_url('/'),
+            'admin_email' => get_option('admin_email'),
+            'support_instructions' => $this->ticket_ai_settings()['instructions'],
+        ];
         $context['now'] = $this->now();
         $context['today'] = current_time('Y-m-d');
         $log = self::decode($run->log);
@@ -1209,6 +1423,8 @@ class ComboStoreAutomation
 
         $prev_depth = self::$depth;
         $prev_auto = self::$current_automation;
+        $prev_sample = $this->running_sample;
+        $this->running_sample = !empty($context['meta']['manual']) || !empty($context['trigger']['sample']);
         self::$depth = (int) $run->depth + 1;
         self::$current_automation = (int) $automation->id;
 
@@ -1269,6 +1485,7 @@ class ComboStoreAutomation
         } finally {
             self::$depth = $prev_depth;
             self::$current_automation = $prev_auto;
+            $this->running_sample = $prev_sample;
         }
 
         if ($status === 'success' || $status === 'filtered') $this->mark_handled($context, (int) $automation->id);
@@ -1403,6 +1620,7 @@ class ComboStoreAutomation
             case 'http_request':  return $this->step_http_request($c);
             case 'condition':     return $this->step_condition($c);
             case 'delay':         return $this->step_delay($c);
+            case 'reply_ticket':  return $this->step_reply_ticket($c, $automation);
         }
         return new WP_Error('unknown_step', 'Unknown step type ' . $type);
     }
@@ -2017,6 +2235,148 @@ class ComboStoreAutomation
         $sent = wp_mail($to, $subject, $is_html ? wpautop($this->clean_html($body)) : wp_strip_all_tags($body), $headers);
         if (!$sent) return new WP_Error('mail_failed', 'wp_mail could not send the email - check Settings -> SMTP.');
         return ['to' => implode(', ', $to), 'subject' => $subject, 'sent' => true];
+    }
+
+    /* ---- Support tickets ------------------------------------------ */
+
+    /**
+     * Reply on a ticket as a staff user ("send"), or keep the text as a draft
+     * the ticket screen offers staff to edit and send ("draft"). "Run now"
+     * works on the latest real ticket, so a test run always saves a draft.
+     */
+    private function step_reply_ticket(array $c, $automation)
+    {
+        $ticket_id = absint($c['ticket_id'] ?? 0);
+        $post = $ticket_id ? get_post($ticket_id) : null;
+        if (!$post || $post->post_type !== 'ticket') return new WP_Error('no_ticket', 'Ticket ' . $ticket_id . ' not found.');
+
+        $message = trim(sanitize_textarea_field(wp_strip_all_tags(str_replace(['<br>', '<br/>', '<br />', '</p>'], "\n", self::str($c, 'message')))));
+        if ($message === '') return new WP_Error('no_message', 'The reply is empty.');
+
+        $test_run = !empty($this->running_sample);
+        $mode = ($c['mode'] ?? 'send') === 'draft' || $test_run ? 'draft' : 'send';
+        $out = ['ticket_id' => $ticket_id, 'mode' => $mode, 'comment_id' => 0, 'emailed' => false, 'status' => (string) get_post_meta($ticket_id, 'markedAs', true) ?: 'open'];
+        if ($test_run) $out['note'] = 'Test run: saved as a draft instead of replying.';
+
+        if ($mode === 'draft') {
+            update_post_meta($ticket_id, self::TICKET_DRAFT_META, wp_slash(self::json([
+                'text' => $message,
+                'source' => 'automation',
+                'automation_id' => (int) ($automation->id ?? 0),
+                'automation_name' => (string) ($automation->name ?? ''),
+                'created_at' => $this->now(),
+            ])));
+            return $out;
+        }
+
+        $ids = self::id_list($c['user_ids'] ?? '');
+        $author_id = 0;
+        foreach ($ids as $id) {
+            if (self::is_ticket_staff_id($id)) { $author_id = $id; break; }
+        }
+        if (!$author_id) $author_id = $this->first_admin_id();
+        $author = get_userdata($author_id);
+        if (!$author) return new WP_Error('no_author', 'No staff user to reply as.');
+        $name = sanitize_text_field(self::str($c, 'author_name')) ?: (string) $author->display_name;
+
+        $comment_id = wp_insert_comment([
+            'comment_post_ID'      => $ticket_id,
+            'comment_author'       => $name,
+            'comment_author_email' => (string) $author->user_email,
+            'comment_author_url'   => '',
+            'comment_content'      => $message,
+            'comment_type'         => '',
+            'comment_parent'       => 0,
+            'user_id'              => $author_id,
+            'comment_approved'     => 1,
+        ]);
+        if (!$comment_id) return new WP_Error('reply_failed', 'The reply could not be saved.');
+        add_comment_meta($comment_id, '_cstore_ai_reply', (int) ($automation->id ?? 0));
+        $out['comment_id'] = (int) $comment_id;
+
+        $status = sanitize_key(self::str($c, 'status'));
+        if (in_array($status, ['open', 'processing', 'closed'], true)) {
+            update_post_meta($ticket_id, 'markedAs', $status);
+            $out['status'] = $status;
+        }
+
+        if (!empty($c['email_customer'])) {
+            $customer = $post->post_author ? get_userdata((int) $post->post_author) : null;
+            $to = $customer ? sanitize_email($customer->user_email) : '';
+            if ($to) {
+                $subject = sprintf('Re: [Ticket #%d] %s', $ticket_id, wp_strip_all_tags((string) $post->post_title));
+                $out['emailed'] = (bool) wp_mail($to, $subject, wpautop(esc_html($message)), ['Content-Type: text/html; charset=UTF-8']);
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * POST ticket_ai_draft {id, action}: the ticket screen's AI reply card.
+     *   get       - the waiting draft (if any) and the Support AI instructions
+     *   generate  - write a new draft with AI ({instructions} adds to it for this one)
+     *   discard   - drop the draft
+     *   save_instructions - {instructions}: store facts for every AI reply (admins, store managers)
+     */
+    public function ticket_ai_draft($request)
+    {
+        $user = $this->token_user($request);
+        if (!$user) return $this->fail('invalid_token', 'Invalid or expired token', 401);
+        if (!array_intersect(self::TICKET_STAFF_ROLES, (array) $user->roles)) {
+            return $this->fail('forbidden', 'Only support staff can use AI replies', 403);
+        }
+        $body = $this->body($request);
+        $action = sanitize_key((string) ($body['action'] ?? 'get'));
+        $can_configure = (bool) array_intersect(self::ADMIN_ROLES, (array) $user->roles);
+
+        if ($action === 'save_instructions') {
+            if (!$can_configure) return $this->fail('forbidden', 'Only administrators and store managers can change the AI instructions', 403);
+            $text = mb_substr(sanitize_textarea_field((string) ($body['instructions'] ?? '')), 0, 8000);
+            update_option(self::TICKET_AI_OPTION, ['instructions' => $text], false);
+            return ['success' => true, 'instructions' => $text];
+        }
+
+        $ticket_id = absint($body['id'] ?? 0);
+        $post = $ticket_id ? get_post($ticket_id) : null;
+        if (!$post || $post->post_type !== 'ticket') return $this->fail('ticket_not_found', 'Ticket not found', 404);
+
+        /* Writing or dropping a draft changes the ticket: Roles & Permissions "edit" on Tickets. */
+        if (in_array($action, ['discard', 'generate'], true) && !in_array('administrator', (array) $user->roles, true) && !user_can($user, 'cstore_edit_tickets')) {
+            return $this->fail('forbidden', 'You are not allowed to edit tickets', 403);
+        }
+
+        if ($action === 'discard') {
+            delete_post_meta($ticket_id, self::TICKET_DRAFT_META);
+            return ['success' => true, 'draft' => null];
+        }
+
+        if ($action === 'generate') {
+            $provider = $this->default_text_provider();
+            if (!$provider) return $this->fail('no_ai_key', 'No AI key is set - add Anthropic, Gemini or OpenAI in Settings -> API Keys.', 400);
+            $ticket = $this->ticket_data($ticket_id);
+            list($system, $prompt) = $this->ticket_reply_prompt($ticket, mb_substr(sanitize_textarea_field((string) ($body['instructions'] ?? '')), 0, 1000));
+            $result = $this->ai_complete($provider, '', $system, $prompt, 2000);
+            if (is_wp_error($result)) return $this->fail($result->get_error_code(), $result->get_error_message(), 502);
+            $draft = [
+                'text' => trim($result['text']),
+                'source' => 'manual',
+                'provider' => $provider,
+                'model' => (string) $result['model'],
+                'user_id' => (int) $user->ID,
+                'created_at' => $this->now(),
+            ];
+            update_post_meta($ticket_id, self::TICKET_DRAFT_META, wp_slash(self::json($draft)));
+            return ['success' => true, 'draft' => $draft];
+        }
+
+        $draft = self::decode(get_post_meta($ticket_id, self::TICKET_DRAFT_META, true), null);
+        return [
+            'success' => true,
+            'draft' => $draft,
+            'ai_ready' => $this->default_text_provider() !== '',
+            'can_configure' => $can_configure,
+            'instructions' => $can_configure ? $this->ticket_ai_settings()['instructions'] : '',
+        ];
     }
 
     private function step_http_request(array $c)

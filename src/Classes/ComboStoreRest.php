@@ -19012,8 +19012,8 @@ class ComboStoreRest
      */
     public function get_license($request)
     {
-        // $auth = $this->license_request_user($request);
-        // if (is_wp_error($auth)) return $auth;
+        $auth = $this->license_request_user($request);
+        if (is_wp_error($auth)) return $auth;
 
         $body_arr = json_decode($request->get_body(), true);
         $body_arr = is_array($body_arr) ? $body_arr : [];
@@ -19026,9 +19026,9 @@ class ComboStoreRest
             $license = $ComboStoreLicenses->get_license(isset($body_arr['id']) ? absint($body_arr['id']) : 0)['license'];
         }
 
-        // if ($license && !$auth['is_staff'] && (int) $license->userid !== (int) $auth['user']->ID) {
-        //     return new WP_Error('forbidden', 'You cannot view this license', array('status' => 403));
-        // }
+        if ($license && !$auth['is_staff'] && (int) $license->userid !== (int) $auth['user']->ID) {
+            return new WP_Error('forbidden', 'You cannot view this license', array('status' => 403));
+        }
 
         $response = ['license' => $license];
 
@@ -22368,7 +22368,49 @@ class ComboStoreRest
             // "loved" => $loved,
         ];
 
+        /*
+            Assignment (ComboStoreSupportAgents: cstore_assigned_to / _at). Staff
+            see who has the ticket; administrators and store managers also get
+            the support agents to pick from, with their open workload. A
+            customer gets neither.
+        */
+        if ($isAdmin) {
+            $assigned_id = (int) get_post_meta($post_id, 'cstore_assigned_to', true);
+            $assignee_user = $assigned_id ? get_userdata($assigned_id) : null;
 
+            $promptData['assignee'] = $assignee_user ? [
+                'id' => (int) $assignee_user->ID,
+                'name' => (string) $assignee_user->display_name,
+                'avatar' => get_avatar_url($assignee_user->ID, ["size" => 40]),
+                'availability' => (string) get_user_meta($assignee_user->ID, 'cstore_agent_availability', true) ?: 'offline',
+            ] : null;
+            $promptData['assigned_at'] = $assignee_user ? (string) get_post_meta($post_id, 'cstore_assigned_at', true) : null;
+            $promptData['can_assign'] = (bool) array_intersect(['administrator', 'store_manager'], (array) $user->roles);
+
+            if ($promptData['can_assign']) {
+                global $wpdb;
+                $open_counts = [];
+                $rows = $wpdb->get_results(
+                    "SELECT a.meta_value agent, COUNT(*) n FROM {$wpdb->postmeta} a
+                     JOIN {$wpdb->posts} p ON p.ID = a.post_id AND p.post_type = 'ticket' AND p.post_status NOT IN ('trash', 'auto-draft')
+                     LEFT JOIN {$wpdb->postmeta} s ON s.post_id = a.post_id AND s.meta_key = 'markedAs'
+                     WHERE a.meta_key = 'cstore_assigned_to' AND COALESCE(s.meta_value, '') <> 'closed'
+                     GROUP BY a.meta_value"
+                );
+                foreach ((array) $rows as $row) {
+                    $open_counts[(int) $row->agent] = (int) $row->n;
+                }
+
+                $promptData['agents'] = array_map(function ($agent) use ($open_counts) {
+                    return [
+                        'id' => (int) $agent->ID,
+                        'name' => (string) $agent->display_name,
+                        'availability' => (string) get_user_meta($agent->ID, 'cstore_agent_availability', true) ?: 'offline',
+                        'open' => $open_counts[(int) $agent->ID] ?? 0,
+                    ];
+                }, get_users(['role' => 'support_agent', 'number' => 200, 'orderby' => 'display_name']));
+            }
+        }
 
         $response['prompt'] = $promptData;
 
@@ -22572,6 +22614,27 @@ class ComboStoreRest
             $query_args['author'] = $user_id;
         }
 
+        /*
+            Staff filter by assignment (ComboStoreSupportAgents' cstore_assigned_to):
+            "unassigned", "mine" or a support agent's user id. Customers only
+            ever see their own tickets, so it is ignored for them.
+        */
+        $assigned = isset($request['assigned']) ? sanitize_key((string) $request['assigned']) : '';
+        if ($isAdmin && $assigned !== '') {
+            if ($assigned === 'unassigned') {
+                $meta_query[] = [
+                    'relation' => 'OR',
+                    ['key' => 'cstore_assigned_to', 'compare' => 'NOT EXISTS'],
+                    ['key' => 'cstore_assigned_to', 'value' => ['', '0'], 'compare' => 'IN'],
+                ];
+            } else {
+                $assigned_id = $assigned === 'mine' ? (int) $user_id : absint($assigned);
+                if ($assigned_id) {
+                    $meta_query[] = ['key' => 'cstore_assigned_to', 'value' => (string) $assigned_id, 'compare' => '='];
+                }
+            }
+        }
+
 
 
         /*
@@ -22706,6 +22769,21 @@ class ComboStoreRest
 
 
 
+                /* Who has the ticket (ComboStoreSupportAgents), for staff only. */
+                $assignee = null;
+                if ($isAdmin) {
+                    $assigned_id = (int) get_post_meta($post_id, 'cstore_assigned_to', true);
+                    $assigned_user = $assigned_id ? get_userdata($assigned_id) : null;
+                    if ($assigned_user) {
+                        $assignee = [
+                            "id" => (int) $assigned_user->ID,
+                            "name" => (string) $assigned_user->display_name,
+                            "avatar" => get_avatar_url($assigned_user->ID, ["size" => 40]),
+                            "availability" => (string) get_user_meta($assigned_user->ID, 'cstore_agent_availability', true) ?: 'offline',
+                        ];
+                    }
+                }
+
                 $entries[] = [
                     "id" => isset($postData->ID) ? $postData->ID : null,
                     "title" => isset($postData->post_title) ? $postData->post_title : null,
@@ -22716,6 +22794,7 @@ class ComboStoreRest
                     "priority" => $priority,
                     "markedAs" => $markedAs,
                     "author" => $author,
+                    "assignee" => $assignee,
 
                     "categories" => $categoriesData,
                     "tags" => $tagsData,
@@ -22740,6 +22819,13 @@ class ComboStoreRest
         $response['total'] = $total;
         $response['max_pages'] = $max_pages;
         $response['posts'] = $entries;
+
+        /* The support agents for the list's "Assigned to" filter, when asked (staff only). */
+        if ($isAdmin && !empty($request['with_agents'])) {
+            $response['agents'] = array_map(function ($agent) {
+                return ['id' => (int) $agent->ID, 'name' => (string) $agent->display_name];
+            }, get_users(['role' => 'support_agent', 'number' => 200, 'orderby' => 'display_name']));
+        }
 
 
         die(wp_json_encode($response));

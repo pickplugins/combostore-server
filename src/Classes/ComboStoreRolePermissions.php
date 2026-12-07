@@ -304,6 +304,7 @@ class ComboStoreRolePermissions
             'get_tickets' => ['view:tickets'], 'get_ticket' => ['view:tickets'],
             'add_ticket' => ['create:tickets'],
             'update_ticket' => ['edit:tickets'], 'assign_ticket' => ['edit:tickets'],
+            'ticket_ai_draft' => ['view:tickets'], /* generate / discard / save_instructions are checked in the handler */
             'delete_tickets' => ['delete:tickets'],
 
             /* Affiliates Dashboard */
