@@ -40,7 +40,7 @@ class ComboStoreAffiliates
     const PAYOUT_DRAWING_STATUSES = ['requested', 'pending', 'processing', 'paid'];
 
     /* Order statuses that earn the commission, and ones that void it. */
-    const ORDER_APPROVE_STATUSES = ['completed', 'delivered'];
+    const ORDER_APPROVE_STATUSES = ['completed', 'delivered', 'exchanged'];
     const ORDER_REJECT_STATUSES  = ['cancelled', 'canceled', 'refunded', 'failed'];
 
     public function __construct()

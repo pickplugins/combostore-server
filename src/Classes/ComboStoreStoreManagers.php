@@ -20,7 +20,7 @@ use Firebase\JWT\Key;
  * and purchases they recorded (cstore_purchases.user_id).
  *
  * Order statuses, grouped:
- *  - DONE_STATUSES: completed, delivered;
+ *  - DONE_STATUSES: completed, delivered, exchanged;
  *  - VOID_STATUSES: cancelled, refunded, failed;
  *  - incomplete is an abandoned checkout, not an order to work;
  *  - anything else is open (pending, confirmed, processing, hold, scheduled...).
@@ -36,7 +36,7 @@ class ComboStoreStoreManagers
     const ADMIN_ROLES  = ['administrator'];
     const MANAGER_ROLE = 'store_manager';
 
-    const DONE_STATUSES = ['completed', 'delivered'];
+    const DONE_STATUSES = ['completed', 'delivered', 'exchanged'];
     const VOID_STATUSES = ['cancelled', 'canceled', 'refunded', 'failed'];
     const SKIP_STATUSES = ['incomplete'];
 
