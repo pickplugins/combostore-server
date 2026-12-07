@@ -5260,9 +5260,11 @@ class ComboStoreRest
                 $postData = get_page_by_path($slug, OBJECT, 'page');
             }
 
+            /* An asked-for post type wins; otherwise a blog post at that path, only when no page has it.
+               (This used to overwrite the page found above, so builder pages came back empty.) */
             if ($post_type) {
                 $postData = get_page_by_path($slug, OBJECT, $post_type);
-            } else {
+            } elseif (empty($postData)) {
                 $postData = get_page_by_path($slug, OBJECT, 'post');
             }
         } else {
