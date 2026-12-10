@@ -12899,6 +12899,20 @@ class ComboStoreRest
     }
 
     /**
+     * Whether the checkout asks for a phone: off only when a cart or checkout
+     * block switches "Enable Phone field?" off (options.phoneField false).
+     */
+    private function checkout_phone_field_on()
+    {
+        foreach ($this->checkout_block_options() as $block) {
+            if (array_key_exists('phoneField', $block['options']) && $block['options']['phoneField'] === false) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * Whether "Enable Shipping Methods?" is on, which makes a shipping method
      * required. A cart block without the key has it on (CartView's default);
      * a checkout block only shows the methods when it is set.
@@ -13592,7 +13606,11 @@ class ComboStoreRest
             (dashboard orders) and "incomplete" captures, like the MOQ check.
         */
         if ($order_status !== 'incomplete' && !$is_staff) {
-            $phone_error = $this->checkout_phone_error($body_arr['billing_phone'] ?? '');
+            $billing_phone = $body_arr['billing_phone'] ?? '';
+            /* "Enable Phone field?" off: no phone is fine, but one that is sent must still be a phone. */
+            $phone_error = (!$this->checkout_phone_field_on() && trim((string) $billing_phone) === '')
+                ? ''
+                : $this->checkout_phone_error($billing_phone);
 
             if ($phone_error === '' && isset($body_arr['shipping_phone']) && trim((string) $body_arr['shipping_phone']) !== '') {
                 $shipping_error = $this->checkout_phone_error($body_arr['shipping_phone']);
@@ -15152,7 +15170,14 @@ class ComboStoreRest
         $courier = sanitize_key($query['courier'] ?? ($flat_headers['x_combo_courier'] ?? ''));
 
         if ($courier === '') {
-            if ($user_agent == 'Steadfast-Webhook/1.0') {
+            // Steadfast: any "Steadfast-Webhook/x" user agent (not only the exact
+            // "Steadfast-Webhook/1.0"), or its payload shape: a notification_type
+            // Steadfast sends.
+            $steadfast_events = ['delivery_status', 'tracking_update', 'consignment_update', 'return_list_accepted', 'payment_request', 'cancel_request', 'return_request', 'pickup_request', 'user_update'];
+            if (
+                stripos((string) $user_agent, 'steadfast') !== false
+                || (isset($body_arr['notification_type']) && in_array(strtolower((string) $body_arr['notification_type']), $steadfast_events, true))
+            ) {
                 $courier = 'steadfast';
             } elseif (!empty($flat_headers['x_pathao_signature'])) {
                 $courier = 'pathao';
