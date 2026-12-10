@@ -4,7 +4,7 @@ Plugin Name: Combo Store - Server
 Plugin URI: http://pickplugins.com/items/woocommerce-product-slider-for-wordpress/
 Description: combo-store
 Version: 1.0.18
-Author: PickPlugins
+Author: PickPlugi
 Text Domain: combostore-server
 Author URI: http://pickplugins.com
 License: GPLv2 or later
