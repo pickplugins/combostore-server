@@ -3,8 +3,8 @@
 Plugin Name: Combo Store - Server
 Plugin URI: http://pickplugins.com/items/woocommerce-product-slider-for-wordpress/
 Description: combo-store
-Version: 1.0.18
-Author: PickPlugi
+Version: 1.0.19
+Author: PickPlugins
 Text Domain: combostore-server
 Author URI: http://pickplugins.com
 License: GPLv2 or later
@@ -18,7 +18,7 @@ define('combo_store_plugin_url', plugins_url('/', __FILE__));
 define('combo_store_plugin_dir', plugin_dir_path(__FILE__));
 define('combo_store_plugin_file', __FILE__);
 define('combo_store_plugin_name', 'Combo Store');
-define('combo_store_plugin_version', '1.0.18');
+define('combo_store_plugin_version', '1.0.19');
 // define('JWT_AUTH_SECRET_KEY', '');
 
 if (file_exists(__DIR__ . '/vendor/autoload.php')) {
@@ -181,6 +181,11 @@ if (class_exists('ComboStore\Classes\ComboStoreSmtp')) {
     new ComboStore\Classes\ComboStoreSmtp();
 }
 
+/* CORS for the API and, optionally, static images/fonts - replaces the Enable CORS plugin (Settings > API Keys > CORS, wp-admin Settings > ComboStore CORS). */
+if (class_exists('ComboStore\Classes\ComboStoreCors')) {
+    new ComboStore\Classes\ComboStoreCors();
+}
+
 /* Google reCAPTCHA on the storefront's public forms (Settings > API Keys > reCAPTCHA, combo-store/v2/*recaptcha*). */
 if (class_exists('ComboStore\Classes\ComboStoreRecaptcha')) {
     new ComboStore\Classes\ComboStoreRecaptcha();
@@ -325,25 +330,7 @@ function combo_store_deactivation()
     do_action('combo_store_deactivation');
 }
 
-// Add CORS headers for the REST API
-function combo_store_add_cors_headers()
-{
-    remove_filter('rest_pre_serve_request', 'rest_send_cors_headers');
-    add_filter('rest_pre_serve_request', function ($value) {
-        header('Access-Control-Allow-Origin: chrome-extension://*');
-        header('Access-Control-Allow-Methods: POST, GET, OPTIONS');
-        header('Access-Control-Allow-Credentials: true');
-        header('Access-Control-Allow-Headers: Origin, X-Requested-With, Content-Type, Accept');
-
-        if ('OPTIONS' === $_SERVER['REQUEST_METHOD']) {
-            status_header(200);
-            exit();
-        }
-
-        return $value;
-    });
-}
-add_action('rest_api_init', 'combo_store_add_cors_headers');
+/* CORS headers for the API now come from ComboStoreCors (Settings > API Keys > CORS). */
 
 add_filter('cron_schedules', 'combo_store_cron_schedules');
 

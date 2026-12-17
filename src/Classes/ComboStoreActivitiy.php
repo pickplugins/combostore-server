@@ -166,6 +166,12 @@ class ComboStoreActivitiy
             $filters['product'] = ['value REGEXP %s', ['"productId":"?' . $product_id . '"?[,}]']];
         }
 
+        /* One visit's path: the storefront stamps value.session on every event (lib/visitContext.js). */
+        $session = strtolower(trim((string) ($args['session'] ?? '')));
+        if (preg_match('/^[a-z0-9]{6,32}$/', $session)) {
+            $filters['session'] = ['value LIKE %s', ['%"session":"' . $session . '"%']];
+        }
+
         /* The table's search box: event, source, IP, browser, platform or the logged value. */
         $keyword = trim(sanitize_text_field((string) ($args['keyword'] ?? '')));
         if ($keyword !== '') {

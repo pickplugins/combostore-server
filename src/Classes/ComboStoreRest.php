@@ -3306,7 +3306,7 @@ class ComboStoreRest
         }
 
         $args = [];
-        foreach (['paged', 'per_page', 'order', 'keyword', 'event', 'source', 'country', 'visitor', 'userid', 'product_id', 'from_date', 'to_date', 'daily'] as $key) {
+        foreach (['paged', 'per_page', 'order', 'keyword', 'event', 'source', 'country', 'visitor', 'userid', 'product_id', 'from_date', 'to_date', 'daily', 'session'] as $key) {
             if (isset($request[$key])) $args[$key] = $request[$key];
         }
 
@@ -17116,6 +17116,7 @@ class ComboStoreRest
         if (!is_array($body_arr)) $body_arr = [];
 
         $body_arr['userid'] = $this->activity_request_user_id($request);
+        unset($body_arr['token']);
 
         $ComboStoreActivitiy = new ComboStoreActivitiy();
         $_response = $ComboStoreActivitiy->create($body_arr);
@@ -17137,6 +17138,15 @@ class ComboStoreRest
     private function activity_request_user_id($request)
     {
         $token = (string) $request->get_header('Authorization');
+        /*
+            Events sent as a page closes (time on page) come as a plain-text
+            request without headers, so the browser can deliver them after
+            the page is gone; their sign-in token is in the body.
+        */
+        if ($token === '') {
+            $body = json_decode($request->get_body(), true);
+            if (is_array($body) && is_string($body['token'] ?? null)) $token = $body['token'];
+        }
         if ($token === '' || !defined('JWT_AUTH_SECRET_KEY')) return 0;
 
         try {
