@@ -32,7 +32,6 @@ class ComboStorePostTypes
 		$combo_store_settings = get_option('combo_store_settings');
 		$productAttributes = isset($combo_store_settings['productAttributes']) ? $combo_store_settings['productAttributes'] : [];
 
-		// error_log(wp_json_encode($productAttributes));
 
 
 		if (empty($productAttributes)) return;

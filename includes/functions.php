@@ -105,7 +105,6 @@ function upload_media_file($data)
 {
   $upload_dir       = wp_upload_dir();
 
-  error_log("Uploading file: " . print_r($data, true));
   //HANDLE UPLOADED FILE
   if (!function_exists('wp_handle_sideload')) {
     require_once(ABSPATH . 'wp-admin/includes/file.php');
@@ -144,7 +143,6 @@ function upload_media_file($data)
   wp_update_attachment_metadata($attach_id, $attach_data);
   $attach_url = wp_get_attachment_url($attach_id);
 
-  error_log(wp_json_encode($attach_data));
 
   $jsonReturn = array(
     'id'  =>  $attach_id,
@@ -366,7 +364,6 @@ add_action('user_register', function ($user_id) {
 //   if ($auth) {
 //     $token = str_replace('Bearer ', '', $auth);
 //     if ($token == 'a3f9c1e8b7d4f6a9c2e5f8d1b3a6c9e7d0f2a4b6c8e1f3a5b7c9d2e4f6a8b0c1') {
-//       error_log($token);
 //       return true;
 //     }
 //   }
@@ -378,11 +375,9 @@ add_action('user_register', function ($user_id) {
 // add_filter('rest_authentication_errors', function ($result) {
 //   if (strpos($_SERVER['REQUEST_URI'], '/wp-json/combo-store/v2/get_settings') !== false) {
 //     $auth = $_SERVER['HTTP_AUTHORIZATION'] ?? '';
-//     error_log($_SERVER['REQUEST_URI']);
 //     $token = str_replace('Bearer ', '', $auth);
 
 //     if ($token == 'a3f9c1e8b7d4f6a9c2e5f8d1b3a6c9e7d0f2a4b6c8e1f3a5b7c9d2e4f6a8b0c1') {
-//       error_log($token);
 //       return true;
 //     }
 //   }

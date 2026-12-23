@@ -12,7 +12,6 @@ if (! defined('ABSPATH')) exit;  // if direct access
 function cstore_process_scheduled_ordersX()
 {
 
-  error_log('cstore_process_scheduled_orders called at ' . current_time('mysql'));
 
 
   global $wpdb;

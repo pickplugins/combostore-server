@@ -1132,7 +1132,5 @@ class ComboStorePayPal
 
             $line .= ' ' . wp_json_encode($safe);
         }
-
-        error_log($line);
     }
 }

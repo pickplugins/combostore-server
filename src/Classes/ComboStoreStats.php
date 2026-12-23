@@ -205,7 +205,6 @@ class ComboStoreStats
         $paged = $args['paged'] ?? 1;
 
 
-        error_log(wp_json_encode($args));
 
         global $wpdb;
 
@@ -1685,8 +1684,7 @@ class ComboStoreStats
         $start_date = $args['start_date'] ?? null;
         $end_date = $args['end_date'] ?? null;
 
-        error_log("start_date: $start_date");
-        error_log("end_date: $end_date");
+
 
         global $wpdb;
 
@@ -2710,7 +2708,8 @@ class ComboStoreStats
         /* Abandoned checkouts started today (shown apart, linking to Incomplete). */
         $abandoned = (int) $wpdb->get_var($wpdb->prepare(
             "SELECT COUNT(*) FROM $table WHERE created_at >= %s AND created_at <= %s AND status IN ('incomplete', 'draft')",
-            "$date 00:00:00", "$date 23:59:59"
+            "$date 00:00:00",
+            "$date 23:59:59"
         ));
 
         $sum = $wpdb->get_row(
@@ -2728,7 +2727,8 @@ class ComboStoreStats
         $y = $wpdb->get_row($wpdb->prepare(
             "SELECT COUNT(*) orders, SUM(IF(COALESCE(status, '') NOT IN ($void), total_amount, 0)) revenue
              FROM $table WHERE created_at >= %s AND created_at <= %s AND COALESCE(status, '') NOT IN ($not_placed)",
-            "$yesterday 00:00:00", "$yesterday $time"
+            "$yesterday 00:00:00",
+            "$yesterday $time"
         ), ARRAY_A);
 
         $by_status = [];

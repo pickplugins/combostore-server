@@ -1945,7 +1945,6 @@ class ComboStoreOrders
         $order_id = isset($prams['order_id']) ? $prams['order_id'] : '';
 
 
-        error_log(wp_json_encode($cartItems));
 
 
 

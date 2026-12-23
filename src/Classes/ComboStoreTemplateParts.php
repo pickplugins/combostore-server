@@ -170,7 +170,6 @@ class ComboStoreTemplateParts
         $response = [];
 
 
-        error_log(wp_json_encode($params, JSON_UNESCAPED_UNICODE));
 
 
 
@@ -525,7 +524,6 @@ class ComboStoreTemplateParts
         $id     = isset($prams->id) ? sanitize_text_field($prams->id) : null;
 
 
-        error_log(wp_json_encode($prams, JSON_UNESCAPED_UNICODE));
 
 
 

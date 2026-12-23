@@ -180,8 +180,6 @@ class PathaoCourier
         $this->username      = trim(wp_unslash((string) ($pathao['username'] ?? '')));
         $this->password      = wp_unslash((string) ($pathao['password'] ?? '')); // পাসওয়ার্ড trim করা হয়নি ইচ্ছাকৃতভাবে
 
-        // ⚠️ আগের কোডে error_log(wp_json_encode($pathao)) ছিল — এতে client_secret ও
-        // পাসওয়ার্ড debug.log-এ plain text-এ লেখা হচ্ছিল। সরিয়ে দেওয়া হয়েছে।
 
         // settings.couriers is where the dashboard saves; settings.courier is the old key.
         $legacy         = $settings['courier']['pathao'] ?? [];

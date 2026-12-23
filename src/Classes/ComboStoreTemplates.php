@@ -21,7 +21,6 @@ class ComboStoreTemplates
     function create_template_part($params)
     {
 
-        error_log(wp_json_encode($params));
 
 
         $title       = isset($params['title']) ? sanitize_text_field($params['title']) : '';
@@ -206,7 +205,6 @@ class ComboStoreTemplates
         $prefix = $wpdb->prefix;
         $table = $prefix . 'cstore_template_parts';
 
-        error_log(wp_json_encode($params));
 
 
 
@@ -222,7 +220,6 @@ class ComboStoreTemplates
 
 
 
-        error_log($content);
 
 
         $data = array(

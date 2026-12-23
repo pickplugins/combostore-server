@@ -3,7 +3,7 @@
 Plugin Name: Combo Store - Server
 Plugin URI: http://pickplugins.com/items/woocommerce-product-slider-for-wordpress/
 Description: combo-store
-Version: 1.0.19
+Version: 1.0.20
 Author: PickPlugins
 Text Domain: combostore-server
 Author URI: http://pickplugins.com
@@ -18,7 +18,7 @@ define('combo_store_plugin_url', plugins_url('/', __FILE__));
 define('combo_store_plugin_dir', plugin_dir_path(__FILE__));
 define('combo_store_plugin_file', __FILE__);
 define('combo_store_plugin_name', 'Combo Store');
-define('combo_store_plugin_version', '1.0.19');
+define('combo_store_plugin_version', '1.0.20');
 // define('JWT_AUTH_SECRET_KEY', '');
 
 if (file_exists(__DIR__ . '/vendor/autoload.php')) {
@@ -48,6 +48,23 @@ spl_autoload_register(function ($class) {
 });
 
 
+
+/*
+ * /wp-json/ on Plain permalinks. A fresh WordPress starts on Plain, where only
+ * ?rest_route= reaches the REST API and /wp-json/... shows the home page. The
+ * dashboard only calls /wp-json/, so nobody could sign in to a new store. This
+ * passes the path on as rest_route before core's rest_api_loaded (priority 10).
+ * With any other permalink setting core has done it already.
+ */
+add_action('parse_request', function ($wp) {
+    if (get_option('permalink_structure') || !empty($wp->query_vars['rest_route'])) return;
+
+    $path = (string) wp_parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_PATH);
+    $base = rtrim((string) wp_parse_url(home_url(), PHP_URL_PATH), '/') . '/' . rest_get_url_prefix();
+    if ($path !== $base && strpos($path, $base . '/') !== 0) return;
+
+    $wp->query_vars['rest_route'] = '/' . trim(rawurldecode(substr($path, strlen($base))), '/');
+}, 1);
 
 use ComboStore\Classes\ComboStoreCore;
 use ComboStore\Classes\SteadfastCourier;

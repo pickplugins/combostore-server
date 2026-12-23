@@ -586,8 +586,6 @@ class ComboStoreStocks
 
         $stock_status = $stock > 0  ? 'instock' : 'outofstock';
 
-        error_log("stock: $stock");
-        error_log("product_id: $product_id");
 
 
         $updated = $wpdb->update(
@@ -603,7 +601,6 @@ class ComboStoreStocks
             array('%d')
         );
 
-        error_log(wp_json_encode($updated));
 
 
         if ($updated === false) {

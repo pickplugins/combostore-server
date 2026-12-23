@@ -434,7 +434,6 @@ class ComboStoreProduct
         $product = $this->get_product(["product_id" => $product_id,]);
 
 
-        error_log(wp_json_encode($license));
 
         if (!$product) {
 

@@ -1669,6 +1669,16 @@ class ComboStoreRest
                 'permission_callback' => array($this, 'api_key_permission'),
             )
         );
+        /* What the checkout asks for, for the storefront server's AI chat orders (lib/chatbotOrder.js). */
+        register_rest_route(
+            'combo-store/v2',
+            '/get_checkout_rules',
+            array(
+                'methods'  => 'POST',
+                'callback' => array($this, 'get_checkout_rules'),
+                'permission_callback' => array($this, 'api_key_permission'),
+            )
+        );
         register_rest_route(
             'combo-store/v2',
             '/get_order_by_hash',
@@ -2542,8 +2552,12 @@ class ComboStoreRest
 
         /* The real content type, not what the browser claims. */
         $allowed = [
-            'jpg|jpeg|jpe' => 'image/jpeg', 'png' => 'image/png', 'webp' => 'image/webp',
-            'gif' => 'image/gif', 'heic' => 'image/heic', 'pdf' => 'application/pdf',
+            'jpg|jpeg|jpe' => 'image/jpeg',
+            'png' => 'image/png',
+            'webp' => 'image/webp',
+            'gif' => 'image/gif',
+            'heic' => 'image/heic',
+            'pdf' => 'application/pdf',
         ];
         $check = wp_check_filetype_and_ext($file['tmp_name'], (string) ($file['name'] ?? ''), $allowed);
         if (empty($check['type'])) {
@@ -5038,8 +5052,13 @@ class ComboStoreRest
 
         $response = [];
         $user_id = 1;
-        // $post_id     = isset($request['id']) ? absint($request['id']) : 0;
-        $post_slug     = isset($request['slug']) ? sanitize_text_field($request['slug']) : "";
+        /* By id: the dashboard's post editor (staff only, drafts included). The storefront asks by slug. */
+        if (empty($request['slug']) && !empty($request['id'])) {
+            return $this->get_post_for_edit($request);
+        }
+        /* Decoded first: sanitize_text_field() strips percent-encoded characters, so a Bangla slug
+           (sent encoded by the storefront) came out empty. get_page_by_path() encodes it again. */
+        $post_slug     = isset($request['slug']) ? sanitize_text_field(rawurldecode($request['slug'])) : "";
 
         if (!$post_slug) {
 
@@ -5054,6 +5073,14 @@ class ComboStoreRest
 
         }
         $post_id = isset($post->ID) ? $post->ID : "";
+
+        /* A slug the post used to have (Automation > Translate slugs): the storefront redirects to the new one. */
+        $slug_moved = false;
+        if (empty($post_id)) {
+            $post = ComboStoreEnglishSlugs::find_by_old_slug($post_slug, 'post');
+            $post_id = $post ? $post->ID : "";
+            $slug_moved = (bool) $post;
+        }
 
 
 
@@ -5162,6 +5189,8 @@ class ComboStoreRest
         $promptData = [
             "id" => isset($postData->ID) ? $postData->ID : null,
             "title" => isset($postData->post_title) ? $postData->post_title : null,
+            "slug" => isset($postData->post_name) ? $postData->post_name : null,
+            "slug_moved" => $slug_moved,
             "content" => $content_html,
             "post_content_html" => isset($post_content_html) ? $post_content_html : '',
 
@@ -5238,7 +5267,9 @@ class ComboStoreRest
 
         $response = [];
         $user_id = 1;
-        $slug     = isset($request['path']) ? sanitize_text_field($request['path']) : '';
+        /* Decoded first: sanitize_text_field() strips percent-encoded characters, so a Bangla slug
+           (sent encoded by the storefront) came out empty. get_page_by_path() encodes it again. */
+        $slug     = isset($request['path']) ? sanitize_text_field(rawurldecode($request['path'])) : '';
         $id     = isset($request['id']) ? sanitize_text_field($request['id']) : '';
         $post_type     = isset($request['post_type']) ? sanitize_text_field($request['post_type']) : '';
 
@@ -5250,8 +5281,6 @@ class ComboStoreRest
 
 
             $slug = str_replace('', '/', $slug); // Replace spaces with hyphens
-            error_log("slug: $slug");
-
 
             if ($slug == "home") {
                 $front_page_id = get_option('page_on_front');
@@ -5266,6 +5295,10 @@ class ComboStoreRest
                 $postData = get_page_by_path($slug, OBJECT, $post_type);
             } elseif (empty($postData)) {
                 $postData = get_page_by_path($slug, OBJECT, 'post');
+            }
+            /* A blog post that used to have this slug. */
+            if (empty($postData) && (!$post_type || $post_type === 'post')) {
+                $postData = ComboStoreEnglishSlugs::find_by_old_slug($slug, 'post');
             }
         } else {
 
@@ -5462,6 +5495,9 @@ class ComboStoreRest
         // $user_id = 1;
 
         $body = $request->get_body();
+
+
+        error_log($body);
         $body_arr = json_decode($body, true);
 
         $post_type     = isset($request['post_type']) ? stripslashes_deep($request['post_type']) : ['post'];
@@ -5479,9 +5515,14 @@ class ComboStoreRest
         $brands     = isset($request['brands']) ? stripslashes_deep($request['brands']) : [];
         $tag     = isset($request['tag']) ? sanitize_text_field($request['tag']) : "";
         $tags     = isset($request['tags']) ? stripslashes_deep($request['tags']) : [];
+        $tag__in     = isset($request['tag__in']) ? sanitize_text_field($request['tag__in']) : '';
+        $category__in     = isset($request['category__in']) ? sanitize_text_field($request['category__in']) : '';
         $post__in     = isset($request['post__in']) ? stripslashes_deep($request['post__in']) : [];
         $post__not_in     = isset($request['post__not_in']) ? stripslashes_deep($request['post__not_in']) : [];
         $stock_status     = isset($request['stock_status']) ? stripslashes_deep($request['stock_status']) : null;
+
+
+        error_log($tag__in);
 
         /*
             The storefront's grid filters (postGridFilters): filter_categories
@@ -5599,7 +5640,6 @@ class ComboStoreRest
                     'operator'    => 'IN',
                 );
             }
-
             //Hello
 
             if (!empty($brand)) {
@@ -5645,6 +5685,108 @@ class ComboStoreRest
                 'operator'    => 'NOT IN',
             );
         }
+
+
+
+
+
+
+
+
+
+
+        /*
+            tag__in: comma separated tag ids, or {currentPostTagsIn} for the tags
+            of the post or product being viewed (currentView.id, sent by the
+            storefront's post grid), which is itself left out of the results.
+            Products are tagged with product_tag, blog posts with post_tag, so
+            this is a tax_query and not WP_Query's own tag__in (post_tag only).
+        */
+        if ($tag__in !== '') {
+            $tag_taxonomies = [];
+            if (in_array('post', (array) $post_type)) $tag_taxonomies[] = 'post_tag';
+            if (in_array('cmb_product', (array) $post_type)) $tag_taxonomies[] = 'product_tag';
+
+            if ($tag__in === '{currentPostTagsIn}') {
+                $current_view = isset($request['currentView']) ? (array) $request['currentView'] : [];
+                $current_id = isset($current_view['id']) ? absint($current_view['id']) : 0;
+                $tag_ids = $current_id && $tag_taxonomies ? wp_get_object_terms($current_id, $tag_taxonomies, ['fields' => 'ids']) : [];
+                $tag_ids = is_wp_error($tag_ids) ? [] : $tag_ids;
+
+                if ($current_id) {
+                    $post__not_in = array_merge((array) $post__not_in, [$current_id]);
+                    /* WP_Query ignores post__not_in when post__in is set. */
+                    if (!empty($post__in)) {
+                        $post__in = array_values(array_diff(array_map('absint', (array) $post__in), [$current_id])) ?: [0];
+                    }
+                }
+
+                /* No tags means nothing is related, not "no restriction". */
+                if (empty($tag_ids)) $post__in = [0];
+            } else {
+                $tag_ids = array_filter(array_map('absint', explode(',', $tag__in)));
+            }
+
+            if (!empty($tag_ids) && $tag_taxonomies) {
+                $tag_query = ['relation' => 'OR'];
+                foreach ($tag_taxonomies as $tag_taxonomy) {
+                    $tag_query[] = array(
+                        'taxonomy' => $tag_taxonomy,
+                        'field'    => 'term_id',
+                        'terms'    => array_values($tag_ids),
+                        'operator'    => 'IN',
+                    );
+                }
+                $tax_query[] = $tag_query;
+            }
+        }
+
+        /*
+            category__in: comma separated category ids, or {currentPostCategoryIn} for the categories
+            of the post or product being viewed (currentView.id, sent by the
+            storefront's post grid), which is itself left out of the results.
+            Products are tagged with product_tag, blog posts with post_tag, so
+            this is a tax_query and not WP_Query's own category__in (post_tag only).
+        */
+        if ($category__in !== '') {
+            $category_taxonomies = [];
+            if (in_array('post', (array) $post_type)) $category_taxonomies[] = 'post_tag';
+            if (in_array('cmb_product', (array) $post_type)) $category_taxonomies[] = 'product_tag';
+
+            if ($category__in === '{currentPostCategoryIn}') {
+                $current_view = isset($request['currentView']) ? (array) $request['currentView'] : [];
+                $current_id = isset($current_view['id']) ? absint($current_view['id']) : 0;
+                $category_ids = $current_id && $category_taxonomies ? wp_get_object_terms($current_id, $category_taxonomies, ['fields' => 'ids']) : [];
+                $category_ids = is_wp_error($category_ids) ? [] : $category_ids;
+
+                if ($current_id) {
+                    $post__not_in = array_merge((array) $post__not_in, [$current_id]);
+                    /* WP_Query ignores post__not_in when post__in is set. */
+                    if (!empty($post__in)) {
+                        $post__in = array_values(array_diff(array_map('absint', (array) $post__in), [$current_id])) ?: [0];
+                    }
+                }
+
+                /* No categories means nothing is related, not "no restriction". */
+                if (empty($category_ids)) $post__in = [0];
+            } else {
+                $category_ids = array_filter(array_map('absint', explode(',', $category__in)));
+            }
+
+            if (!empty($category_ids) && $category_taxonomies) {
+                $category_query = ['relation' => 'OR'];
+                foreach ($category_taxonomies as $category_taxonomy) {
+                    $category_query[] = array(
+                        'taxonomy' => $category_taxonomy,
+                        'field'    => 'term_id',
+                        'terms'    => array_values($category_ids),
+                        'operator'    => 'IN',
+                    );
+                }
+                $tax_query[] = $category_query;
+            }
+        }
+
 
 
 
@@ -5719,6 +5861,7 @@ class ComboStoreRest
         }
 
 
+        error_log(wp_json_encode($query_args));
 
         $wp_query = new WP_Query($query_args);
 
@@ -7256,6 +7399,20 @@ class ComboStoreRest
                     "visibility" => $visibilityData,
 
                 ];
+
+                /*
+                    with_excerpt (the storefront's sitemap.xml): a short plain
+                    summary - the product's excerpt, else its description cut
+                    to 40 words. Only on request, so product grids (whose
+                    postExcerpt element reads post.excerpt) are unchanged.
+                */
+                if (!empty($request['with_excerpt'])) {
+                    $excerpt_raw = isset($postData->post_excerpt) ? trim((string) $postData->post_excerpt) : '';
+                    if ($excerpt_raw === '') {
+                        $excerpt_raw = isset($postData->post_content) ? (string) $postData->post_content : '';
+                    }
+                    $entry['excerpt'] = wp_trim_words(wp_strip_all_tags(strip_shortcodes($excerpt_raw)), 40, '…');
+                }
 
                 if ($product_data) {
 
@@ -11730,11 +11887,18 @@ class ComboStoreRest
 
 
         $post_id     = isset($request['id']) ? absint($request['id']) : 1;
-        $post_slug     = isset($request['slug']) ? sanitize_text_field($request['slug']) : "";
+        /* Decoded first, as in get_post(): sanitize_text_field() strips a percent-encoded (Bangla) slug. */
+        $post_slug     = isset($request['slug']) ? sanitize_text_field(rawurldecode($request['slug'])) : "";
 
 
+        /* A slug the product used to have (Automation > Translate slugs): the storefront redirects to the new one. */
+        $slug_moved = false;
         if (!empty($post_slug)) {
             $post = get_page_by_path($post_slug, OBJECT, "cmb_product");
+            if (!$post) {
+                $post = ComboStoreEnglishSlugs::find_by_old_slug($post_slug, 'cmb_product');
+                $slug_moved = (bool) $post;
+            }
             $post_id = $post ? $post->ID : null;
         }
 
@@ -11763,7 +11927,6 @@ class ComboStoreRest
 
         $visibility = get_the_terms($post_id, 'product_visibility');
 
-        error_log(wp_json_encode($visibility));
 
 
         $visibility = $visibility ? $visibility : [];
@@ -11846,6 +12009,7 @@ class ComboStoreRest
             "post_content_html" => isset($post_content_html) ? $post_content_html : '',
             "post_excerpt" => isset($postData->post_excerpt) ? $postData->post_excerpt : "",
             "slug" => isset($postData->post_name) ? $postData->post_name : '',
+            "slug_moved" => $slug_moved,
             "postStatus" => isset($postData->post_status) ? $postData->post_status : '',
             "featured" => $featured,
             "post_thumbnail" => !empty($post_thumbnail) ? $post_thumbnail : [],
@@ -12386,7 +12550,6 @@ class ComboStoreRest
 
         $featured = $request->get_param('featured');
 
-        error_log("featured:$featured");
 
         $categoryIds = [];
         foreach ($categories as $category) {
@@ -12480,110 +12643,137 @@ class ComboStoreRest
      */
     public function update_post($request)
     {
+        $user = $this->require_blog_admin($request);
+        if (is_wp_error($user)) return $user;
 
-
-        $token = $request->get_header('Authorization');
-
-
-
-        if (!$token) {
-            return new WP_Error('missing_token', 'Authorization token is required', array('status' => 401));
+        $post_id = absint($request['id'] ?? 0);
+        $post = $post_id ? get_post($post_id) : null;
+        if (!$post || $post->post_type !== 'post') {
+            return new WP_Error('not_found', 'Post not found', array('status' => 404));
         }
 
-        // Remove "Bearer " prefix if present
-        $token = str_replace('Bearer ', '', $token);
+        /* So an administrator's embeds are kept (kses follows the current user). */
+        wp_set_current_user($user->ID);
 
-
-        // Decode the token
-        try {
-            $decoded_token = JWT::decode($token, new Key(JWT_AUTH_SECRET_KEY, 'HS256'));
-        } catch (Exception $e) {
-            return new WP_Error('invalid_token', 'Invalid or expired token', array('status' => 401));
+        /*
+            Only the fields that were sent are changed. A missing one used to go
+            to wp_update_post as null, which emptied the content and unpublished
+            the post.
+        */
+        $update = ['ID' => $post_id];
+        $fields = [
+            'title'          => 'post_title',
+            'post_content'   => 'post_content',
+            'post_excerpt'   => 'post_excerpt',
+            'comment_status' => 'comment_status',
+        ];
+        foreach ($fields as $param => $field) {
+            $value = $request->get_param($param);
+            if (is_string($value)) $update[$field] = $value;
         }
-
-
-        // Get user by ID
-        // $user = get_user_by('id', $decoded_token->sub);
-
-
-
-        $user_id = $decoded_token->sub ?? $decoded_token->user_id ?? $decoded_token->data->user->id ?? null;
-
-        if (!$user_id) {
-            return new WP_Error('invalid_token', 'User ID not found in token', array('status' => 401));
-        }
-        $body = $request->get_body();
-
-        // $body_arr = json_decode($body);
-        $body_arr = json_decode($body, true);
-
-
-        $post_id     = isset($request['id']) ? sanitize_text_field($request['id']) : 0;
-
-        $post_title = $request->get_param('title');
-        $post_slug = $request->get_param('slug');
-        $post_content = $request->get_param('post_content');
-        $post_excerpt = $request->get_param('post_excerpt');
-        $post_status = $request->get_param('postStatus');
-        $comment_status = $request->get_param('comment_status');
-        $post_parent = $request->get_param('post_parent');
+        $status = $request->get_param('postStatus');
+        if (in_array($status, ['publish', 'draft', 'pending', 'private', 'future'], true)) $update['post_status'] = $status;
         $menu_order = $request->get_param('menu_order');
+        if (is_numeric($menu_order)) $update['menu_order'] = (int) $menu_order;
+        /* An empty slug keeps the current one. */
+        $slug = $request->get_param('slug');
+        $slug = is_string($slug) ? sanitize_title($slug) : '';
+        if ($slug !== '') $update['post_name'] = $slug;
+
+        $result = wp_update_post(wp_slash($update), true);
+        if (is_wp_error($result)) {
+            die(wp_json_encode(['errors' => $result->get_error_message()]));
+        }
+
         $categories = $request->get_param('categories');
-
+        if (is_array($categories)) {
+            wp_set_post_terms($post_id, array_filter(array_map('absint', array_column($categories, 'term_id'))), 'category');
+        }
         $tags = $request->get_param('tags');
+        if (is_array($tags)) {
+            wp_set_post_terms($post_id, array_map('sanitize_text_field', array_column($tags, 'name')), 'post_tag');
+        }
 
-
-        $tags = $tags ? $tags : [];
-
-        $categories = $categories ? $categories : [];
-
-
-        $post_thumbnail = $request->get_param('post_thumbnail');
-        $post_thumbnail_id = isset($post_thumbnail['id']) ? $post_thumbnail['id'] : '';
+        $thumbnail = $request->get_param('post_thumbnail');
+        if (is_array($thumbnail)) {
+            $thumbnail_id = absint($thumbnail['id'] ?? 0);
+            if ($thumbnail_id) set_post_thumbnail($post_id, $thumbnail_id);
+            else delete_post_thumbnail($post_id);
+        }
 
         $featured = $request->get_param('featured');
+        if ($featured !== null) $this->save_product_featured($post_id, $featured);
 
-
-        $categoryIds = [];
-        foreach ($categories as $category) {
-            $categoryIds[] = $category['term_id'];
+        $gallery = $request->get_param('gallery');
+        if (is_array($gallery)) {
+            update_post_meta($post_id, 'gallery', wp_slash(array_values(array_map(function ($g) {
+                return ['id' => absint($g['id'] ?? 0), 'title' => sanitize_text_field($g['title'] ?? ''), 'src' => esc_url_raw($g['src'] ?? '')];
+            }, array_filter($gallery, 'is_array')))));
+        }
+        $related = $request->get_param('related_posts');
+        if (is_array($related)) {
+            update_post_meta($post_id, 'relatedPrompts', wp_slash(array_values(array_map(function ($r) {
+                return ['id' => absint($r['id'] ?? 0), 'title' => sanitize_text_field($r['title'] ?? '')];
+            }, array_filter($related, 'is_array')))));
         }
 
+        die(wp_json_encode(['success' => 'The post has been updated.', 'post' => $this->post_edit_data($post_id)]));
+    }
 
-
-        $tagIds = [];
-        foreach ($tags as $tag) {
-            $tagIds[] = $tag['name'];
+    /** Blog posts are the dashboard's Blogs group: administrators only. */
+    private function require_blog_admin($request)
+    {
+        $user = $this->get_ticket_user($request);
+        if (is_wp_error($user)) return $user;
+        if (!in_array('administrator', (array) $user->roles, true)) {
+            return new WP_Error('forbidden', 'Only administrators can edit blog posts', array('status' => 403));
         }
+        return $user;
+    }
 
+    /** get_post by id: a blog post's saved fields, for the dashboard's editor. */
+    private function get_post_for_edit($request)
+    {
+        $user = $this->require_blog_admin($request);
+        if (is_wp_error($user)) return $user;
 
+        $post_id = absint($request['id']);
+        if (!$post_id || get_post_type($post_id) !== 'post') {
+            return new WP_Error('not_found', 'Post not found', array('status' => 404));
+        }
+        die(wp_json_encode(['post' => $this->post_edit_data($post_id)]));
+    }
 
-        $response = [];
-        $postData = [
-            "ID" => $post_id,
-            "post_title" => $post_title,
-            "post_name" => $post_slug,
-            "post_content" => $post_content,
-            "post_excerpt" => $post_excerpt,
-            "post_status" => $post_status,
-            "comment_status" => $comment_status,
-            "post_parent" => $post_parent,
-            "menu_order" => $menu_order,
+    /** What the post editor shows and update_post takes back, as stored (not rendered). */
+    private function post_edit_data($post_id)
+    {
+        $post = get_post($post_id);
+        $terms = function ($taxonomy) use ($post_id) {
+            $found = get_the_terms($post_id, $taxonomy);
+            return array_map(function ($t) {
+                return ['term_id' => $t->term_id, 'name' => html_entity_decode($t->name, ENT_QUOTES), 'slug' => $t->slug];
+            }, is_array($found) ? array_values($found) : []);
+        };
+        $gallery = get_post_meta($post_id, 'gallery', true);
+        $related = get_post_meta($post_id, 'relatedPrompts', true);
+
+        return [
+            'id'             => $post->ID,
+            'title'          => $post->post_title,
+            'slug'           => rawurldecode($post->post_name),
+            'post_content'   => $post->post_content,
+            'post_excerpt'   => $post->post_excerpt,
+            'postStatus'     => $post->post_status,
+            'comment_status' => $post->comment_status,
+            'menu_order'     => (int) $post->menu_order,
+            'post_date'      => $post->post_date,
+            'featured'       => self::is_truthy_featured(get_post_meta($post_id, 'featured', true)),
+            'post_thumbnail' => ['id' => (int) get_post_thumbnail_id($post_id), 'src' => (string) get_the_post_thumbnail_url($post_id)],
+            'categories'     => $terms('category'),
+            'tags'           => $terms('post_tag'),
+            'gallery'        => is_array($gallery) ? array_values($gallery) : [],
+            'related_posts'  => is_array($related) ? array_values($related) : [],
         ];
-        wp_update_post($postData);
-
-        wp_set_post_terms($post_id, $categoryIds, 'category');
-        wp_set_post_terms($post_id, $tagIds, 'post_tag');
-
-
-
-
-        set_post_thumbnail($post_id, $post_thumbnail_id);
-
-
-
-
-        die(wp_json_encode($response));
     }
 
     /**
@@ -12896,6 +13086,44 @@ class ComboStoreRest
             }
         }
         return false;
+    }
+
+    /**
+     * The checkout's rules as the cart / checkout blocks set them, so an order
+     * prepared outside the checkout (the AI chat) asks for the same details.
+     * create_order still enforces its own checks on the order itself.
+     */
+    public function get_checkout_rules($request)
+    {
+        $first = function ($key) {
+            foreach ($this->checkout_block_options() as $block) {
+                if (!empty($block['options'][$key]) && is_scalar($block['options'][$key])) {
+                    return sanitize_text_field((string) $block['options'][$key]);
+                }
+            }
+            return '';
+        };
+        $shown = function ($key) {
+            foreach ($this->checkout_block_options() as $block) {
+                if (array_key_exists($key, $block['options']) && $block['options'][$key] === false) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        return rest_ensure_response([
+            'success'                  => true,
+            'phone_field'              => $this->checkout_phone_field_on(),
+            'email_field'              => $shown('emailField'),
+            'address_field'            => $shown('addressField'),
+            'country_city_field'       => $shown('countryCity'),
+            'country_city_required'    => $this->checkout_country_city_required(),
+            'shipping_method_required' => $this->checkout_shipping_method_required(),
+            'default_country'          => $first('defaultCountry'),
+            'default_city'             => $first('defaultCity'),
+            'default_shipping_method'  => $first('defaultShippingMethod'),
+        ]);
     }
 
     /**
@@ -19645,10 +19873,12 @@ class ComboStoreRest
         }
         /* And the numbers the customer ordered with. */
         global $wpdb;
-        foreach ($wpdb->get_results($wpdb->prepare(
-            "SELECT DISTINCT billing_phone, shipping_phone FROM {$wpdb->prefix}cstore_orders WHERE userid = %d LIMIT 50",
-            $customer->ID
-        )) as $row) {
+        foreach (
+            $wpdb->get_results($wpdb->prepare(
+                "SELECT DISTINCT billing_phone, shipping_phone FROM {$wpdb->prefix}cstore_orders WHERE userid = %d LIMIT 50",
+                $customer->ID
+            )) as $row
+        ) {
             $add_number($row->billing_phone);
             $add_number($row->shipping_phone);
         }
@@ -20662,9 +20892,11 @@ class ComboStoreRest
         if ($has('phone')) {
             $new_phone = trim(sanitize_text_field((string) $userData['phone']));
             $old_phone = (string) get_user_meta($id, 'phone', true);
-            if ($new_phone !== ''
+            if (
+                $new_phone !== ''
                 && ComboStoreRegister::phone_key($new_phone) !== ComboStoreRegister::phone_key($old_phone)
-                && ComboStoreRegister::phone_taken($new_phone, (int) $id)) {
+                && ComboStoreRegister::phone_taken($new_phone, (int) $id)
+            ) {
                 die(wp_json_encode(array(
                     'error' => true,
                     'field' => 'phone',
@@ -20868,8 +21100,12 @@ class ComboStoreRest
                 $billing_city = get_user_meta($user->ID, 'billing_city', true);
                 $billing_country = get_user_meta($user->ID, 'billing_country', true);
 
+                $billing_address1 = get_user_meta($user->ID,  "billing_address1", true);
+                $billing_address2 = get_user_meta($user->ID,  "billing_address2", true);
 
                 $user_data->phone = $phone ? $phone : "";
+                $user_data->billing_address1 = $billing_address1 ? $billing_address1 : '';
+                $user_data->billing_address2 = $billing_address2 ? $billing_address2 : '';
                 $user_data->addresses = $addresses ? $addresses : [];
                 $user_data->phones = $phones ? $phones : [];
                 $user_data->billing_email = $billing_email ? $billing_email : $user->user_email;

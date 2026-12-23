@@ -916,8 +916,6 @@ class ComboStoreShipping
 
         $methods = $wpdb->get_results($query);
 
-        error_log("methods");
-        error_log(wp_json_encode($methods));
 
 
         if (empty($methods)) {
@@ -979,8 +977,6 @@ class ComboStoreShipping
      * ---------------------------------------------------------
      */
 
-        error_log("available_methods");
-        error_log(wp_json_encode($available_methods));
 
 
 

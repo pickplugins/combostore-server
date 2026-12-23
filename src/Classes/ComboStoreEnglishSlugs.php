@@ -43,6 +43,47 @@ class ComboStoreEnglishSlugs
         return (string) $post_name !== '' && (bool) preg_match('/^[a-z0-9-]+$/', (string) $post_name);
     }
 
+    /**
+     * Rename a post or product to an English slug. Returns the slug saved
+     * (numbered when another one has it), or a WP_Error.
+     *
+     * Only post_name is written: wp_update_post would also re-filter the
+     * content, which outside a signed-in request (WP-Cron) strips embeds.
+     * wp_check_for_changed_slugs keeps a published one's old slug in
+     * _wp_old_slug, so find_by_old_slug can send old links on.
+     */
+    public static function rename($post_id, $slug)
+    {
+        $before = get_post($post_id);
+        $slug = self::english_slug($slug);
+        if (!$before || $slug === '') return new \WP_Error('bad_slug', 'No post or no English slug.');
+        $slug = wp_unique_post_slug($slug, $before->ID, $before->post_status, $before->post_type, (int) $before->post_parent);
+        if ($slug === $before->post_name) return $slug;
+
+        global $wpdb;
+        if ($wpdb->update($wpdb->posts, ['post_name' => $slug], ['ID' => $before->ID]) === false) {
+            return new \WP_Error('db_error', 'Could not save the slug.');
+        }
+        clean_post_cache($before->ID);
+        wp_check_for_changed_slugs($before->ID, get_post($before->ID), $before);
+        return $slug;
+    }
+
+    /** The published post or product that used to have this slug, or null. */
+    public static function find_by_old_slug($slug, $post_type)
+    {
+        $slug = sanitize_title_for_query(wp_basename((string) $slug));
+        if ($slug === '') return null;
+        $found = get_posts([
+            'post_type'   => $post_type,
+            'post_status' => 'publish',
+            'numberposts' => 1,
+            'meta_key'    => '_wp_old_slug',
+            'meta_value'  => $slug,
+        ]);
+        return $found[0] ?? null;
+    }
+
     public function filter_post_data($data, $postarr)
     {
         if (!in_array($data['post_type'] ?? '', self::POST_TYPES, true)) return $data;

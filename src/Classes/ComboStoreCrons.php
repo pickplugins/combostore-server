@@ -55,7 +55,6 @@ class ComboStoreCrons
      */
     function cstore_process_scheduled_orders()
     {
-        error_log('cstore_process_scheduled_orders called at ' . current_time('mysql'));
 
 
         global $wpdb;
@@ -82,7 +81,6 @@ class ComboStoreCrons
 
 
 
-        error_log('Scheduled order IDs: ' . implode(', ', $order_ids));
 
 
         if (empty($order_ids)) {
