@@ -29,7 +29,7 @@ use Firebase\JWT\Key;
  *
  * Steps: ai_text, ai_image, find_posts, create_post, update_post,
  * set_thumbnail, product_seo, translate_slugs, regenerate_slugs, generate_tags,
- * generate_excerpts, assign_order, update_order, add_contact, send_email, http_request, condition, delay. A condition that fails stops
+ * generate_excerpts, rename_thumbnails, assign_order, update_order, add_contact, send_email, http_request, condition, delay. A condition that fails stops
  * the run as "filtered"; a delay parks it as "waiting" until resume_at.
  *
  * AI keys come from Settings > API Keys (option combo_store_settings,
@@ -69,7 +69,7 @@ class ComboStoreAutomation
 
     const STEPS = [
         'ai_text', 'ai_image', 'find_posts', 'create_post', 'update_post', 'set_thumbnail',
-        'product_seo', 'translate_slugs', 'regenerate_slugs', 'generate_tags', 'generate_excerpts', 'assign_order', 'update_order', 'add_contact', 'send_email',
+        'product_seo', 'translate_slugs', 'regenerate_slugs', 'generate_tags', 'generate_excerpts', 'rename_thumbnails', 'assign_order', 'update_order', 'add_contact', 'send_email',
         'http_request', 'condition', 'delay', 'reply_ticket',
     ];
 
@@ -92,6 +92,12 @@ class ComboStoreAutomation
     const TAGS_TITLE_META = '_cstore_tags_title';
     /* md5 of the title a post's / product's excerpt was last written from (generate_excerpts). */
     const EXCERPT_TITLE_META = '_cstore_excerpt_title';
+    /* On a post / product: "{md5 of its title}:{thumbnail id}" last used by rename_thumbnails. */
+    const THUMB_TITLE_META = '_cstore_thumb_title';
+    /* On an image: the post / product rename_thumbnails named it after (one image can be the thumbnail of several). */
+    const THUMB_OWNER_META = '_cstore_thumb_for';
+    /* On an image: files under its earlier names, kept so old links work (paths in the uploads folder). */
+    const OLD_FILES_META = '_cstore_old_files';
     /* Titles one AI request translates into slugs. */
     const AI_SLUG_BATCH = 20;
 
@@ -118,6 +124,7 @@ class ComboStoreAutomation
 
     public function __construct()
     {
+        add_action('delete_attachment', array($this, 'delete_old_files'));
         add_action('rest_api_init', array($this, 'maybe_upgrade_schema'), 5);
         add_action('rest_api_init', array($this, 'register_routes'));
 
@@ -1633,6 +1640,7 @@ class ComboStoreAutomation
             case 'regenerate_slugs': return $this->step_regenerate_slugs($c);
             case 'generate_tags': return $this->step_generate_tags($c);
             case 'generate_excerpts': return $this->step_generate_excerpts($c);
+            case 'rename_thumbnails': return $this->step_rename_thumbnails($c);
             case 'assign_order':  return $this->step_assign_order($c);
             case 'update_order':  return $this->step_update_order($c);
             case 'add_contact':   return $this->step_add_contact($c);
@@ -2617,6 +2625,266 @@ class ComboStoreAutomation
         $out['first'] = $out['items'][0];
         $out['summary'] = implode("\n", $lines);
         return $out;
+    }
+
+    /**
+     * Name the featured image of posts and products after their title: its file
+     * (IMG_2034.jpg -> red-cotton-saree.jpg, "rename_file"), its media slug,
+     * and its alt text when that is empty ("fill_alt").
+     *
+     * The file is copied, not moved: the old one stays, because post content,
+     * galleries and other sites link to it. A Bangla (non-Latin) title takes
+     * the post's own slug when that is English, else AI translates it.
+     *
+     * Each title + image is used once (THUMB_TITLE_META). An image shared by
+     * several posts keeps the name it got from the first one.
+     */
+    private function step_rename_thumbnails(array $c)
+    {
+        global $wpdb;
+        $types = ['post' => ['post'], 'cmb_product' => ['cmb_product']][$c['post_type'] ?? ''] ?? ['post', 'cmb_product'];
+        $statuses = ($c['status'] ?? 'publish') === 'any' ? ['publish', 'draft', 'pending', 'future', 'private'] : ['publish'];
+        $preview = ($c['mode'] ?? 'save') === 'preview';
+        $use_ai = ($c['non_english'] ?? 'translate') !== 'skip';
+        $rename_file = !isset($c['rename_file']) || !empty($c['rename_file']);
+        $fill_alt = !isset($c['fill_alt']) || !empty($c['fill_alt']);
+        $limit = min(50, max(1, absint($c['limit'] ?? 0) ?: 20));
+
+        $where = '';
+        $redo = false;
+        if (($c['which'] ?? 'all') === 'ids') {
+            $ids = array_slice(self::id_list($c['ids'] ?? ''), 0, 200);
+            /* Never fall through to the whole store when a tag came out empty. */
+            if (!$ids) return new WP_Error('no_ids', 'No post or product ID was given.');
+            $where = ' AND p.ID IN (' . implode(',', $ids) . ')';
+            $redo = !empty($c['redo']);
+        }
+        if (!$redo) {
+            $where .= $wpdb->prepare(" AND NOT EXISTS (SELECT 1 FROM {$wpdb->postmeta} m WHERE m.post_id = p.ID AND m.meta_key = %s AND m.meta_value = CONCAT(MD5(p.post_title), ':', t.meta_value))", self::THUMB_TITLE_META);
+        }
+        $in = function ($list) {
+            return "'" . implode("','", array_map('esc_sql', $list)) . "'";
+        };
+        $done = function ($r) use ($preview) {
+            if (!$preview) update_post_meta((int) $r->ID, self::THUMB_TITLE_META, md5($r->post_title) . ':' . $r->thumb);
+        };
+        $plain = function ($title) {
+            return trim(html_entity_decode(wp_strip_all_tags($title), ENT_QUOTES, 'UTF-8'));
+        };
+
+        /* Newest first, reading on past the ones already named right, up to 2000 a run. */
+        $rows = [];
+        $slugs = [];
+        $translate = [];
+        $claimed = [];
+        $before = PHP_INT_MAX;
+        for ($page = 0; $page < 10 && count($rows) < $limit; $page++) {
+            $found = $wpdb->get_results(
+                "SELECT p.ID, p.post_type, p.post_title, p.post_name, t.meta_value AS thumb FROM {$wpdb->posts} p
+                INNER JOIN {$wpdb->postmeta} t ON t.post_id = p.ID AND t.meta_key = '_thumbnail_id' AND t.meta_value REGEXP '^[1-9][0-9]*$'
+                WHERE p.post_type IN ({$in($types)}) AND p.post_status IN ({$in($statuses)}) AND p.post_title <> ''
+                AND p.ID < $before $where ORDER BY p.ID DESC LIMIT 200"
+            );
+            if ($wpdb->last_error) return new WP_Error('db_error', 'Could not look up the thumbnails.');
+            _prime_post_caches(array_map('intval', wp_list_pluck($found, 'thumb')), false, true);
+            foreach ($found as $r) {
+                if (count($rows) >= $limit) break;
+                $image = (int) $r->thumb;
+                $owner = (int) get_post_meta($image, self::THUMB_OWNER_META, true);
+                if (isset($claimed[$image]) || ($owner && $owner !== (int) $r->ID && (int) get_post_thumbnail_id($owner) === $image)) {
+                    $done($r);
+                    continue;
+                }
+                $title = $plain($r->post_title);
+                $slug = '';
+                if (!preg_match('/(?![\x00-\x7F])[\p{L}\p{Nd}]/u', remove_accents($title))) {
+                    $slug = self::english_slug($title);
+                } elseif (self::is_english_slug($r->post_name) && !preg_match('/^(post|cmb_product|product)?-?\d+$/', $r->post_name)) {
+                    $slug = $r->post_name;
+                } else {
+                    /* Those past one AI request wait for the next run. */
+                    if (!$use_ai || count($translate) >= self::AI_SLUG_BATCH) continue;
+                    $translate[] = $r;
+                }
+                /* Cut a long one at a word. */
+                if (strlen($slug) > 75) $slug = trim(preg_replace('/-[^-]*$/', '', substr($slug, 0, 76)), '-');
+                if ($slug !== '') {
+                    $same = '/^' . preg_quote($slug, '/') . '(-\d+)?$/';
+                    $file = preg_replace('/-scaled$/', '', pathinfo((string) get_post_meta($image, '_wp_attached_file', true), PATHINFO_FILENAME));
+                    $post = get_post($image);
+                    if ($post && preg_match($same, $post->post_name)
+                        && (!$rename_file || preg_match($same, $file))
+                        && (!$fill_alt || trim((string) get_post_meta($image, '_wp_attachment_image_alt', true)) !== '')) {
+                        $done($r);
+                        continue;
+                    }
+                    $slugs[(int) $r->ID] = $slug;
+                }
+                $claimed[$image] = true;
+                $rows[] = $r;
+            }
+            if (count($found) < 200) break;
+            $before = (int) end($found)->ID;
+        }
+
+        $out = ['count' => count($rows), 'changed' => 0, 'preview' => $preview, 'items' => [], 'first' => new \stdClass(), 'summary' => ''];
+        if (!$rows) {
+            if (!isset($c['stop_if_empty']) || !empty($c['stop_if_empty'])) $out['_control'] = 'stop';
+            return $out;
+        }
+
+        $waiting = [];
+        $ai_error = '';
+        if ($translate) {
+            $answer = $this->ai_slugs($translate, $c);
+            if (is_wp_error($answer)) {
+                /* The others can still be done; these are tried again next run. */
+                if (!$slugs) return $answer;
+                $ai_error = $answer->get_error_message();
+                $waiting = array_map('intval', wp_list_pluck($translate, 'ID'));
+            } else {
+                $slugs += $answer;
+            }
+        }
+
+        $lines = [];
+        foreach ($rows as $r) {
+            $id = (int) $r->ID;
+            $image = (int) $r->thumb;
+            $slug = $slugs[$id] ?? '';
+            $item = ['id' => $id, 'type' => $r->post_type, 'title' => $r->post_title, 'image_id' => $image, 'old_file' => wp_basename((string) get_post_meta($image, '_wp_attached_file', true))];
+            $post = get_post($image);
+            if (in_array($id, $waiting, true)) {
+                $item['error'] = $ai_error;
+            } else {
+                $changed = false;
+                if ($slug === '') {
+                    $item['error'] = 'No English name could be made from this title.';
+                } elseif (!$post || $post->post_type !== 'attachment' || strpos((string) $post->post_mime_type, 'image/') !== 0) {
+                    $item['error'] = 'The thumbnail is not an image in the media library.';
+                } else {
+                    if ($rename_file) {
+                        $file = $this->rename_image_file($image, $slug, $preview);
+                        if (is_wp_error($file)) {
+                            $item['error'] = $file->get_error_message();
+                        } else {
+                            $item['file'] = $file;
+                            $changed = $file !== $item['old_file'];
+                        }
+                    }
+                    $item['slug'] = $slug;
+                    if (!$preview) {
+                        $saved = ComboStoreEnglishSlugs::rename($image, $slug);
+                        if (is_wp_error($saved)) {
+                            $item['error'] = $saved->get_error_message();
+                        } else {
+                            $item['slug'] = $saved;
+                            $changed = $changed || $saved !== $post->post_name;
+                        }
+                    }
+                    if ($fill_alt && trim((string) get_post_meta($image, '_wp_attachment_image_alt', true)) === '') {
+                        $item['alt'] = sanitize_text_field($plain($r->post_title));
+                        if (!$preview) {
+                            update_post_meta($image, '_wp_attachment_image_alt', wp_slash($item['alt']));
+                            $changed = true;
+                        }
+                    }
+                    if (!$preview) {
+                        update_post_meta($image, self::THUMB_OWNER_META, $id);
+                        $item['url'] = (string) wp_get_attachment_url($image);
+                    }
+                }
+                if ($changed && !$preview) $out['changed']++;
+                $done($r);
+            }
+            $out['items'][] = $item;
+            $lines[] = $item['title'] . ': ' . ($item['error'] ?? $item['old_file'] . ' -> ' . ($item['file'] ?? $item['slug']));
+        }
+        $out['first'] = $out['items'][0];
+        $out['summary'] = implode("\n", $lines);
+        return $out;
+    }
+
+    /**
+     * Give an image and its sizes a new file name by copying them, and point
+     * the media item at the copies. The old files stay (OLD_FILES_META).
+     * Returns the new file name (the current one when it already fits), or a
+     * WP_Error with nothing changed. $preview only works the name out.
+     */
+    private function rename_image_file($image_id, $name, $preview = false)
+    {
+        if (get_post_meta($image_id, '_combostore_secure', true)) return new WP_Error('restricted', 'A restricted file is not renamed.');
+        $file = get_attached_file($image_id, true);
+        $root = wp_normalize_path(trailingslashit(wp_get_upload_dir()['basedir']));
+        if (!$file || !is_file($file) || strpos(wp_normalize_path(realpath($file)), wp_normalize_path(trailingslashit(realpath($root)))) !== 0) {
+            return new WP_Error('file_missing', 'The image file is not in the uploads folder.');
+        }
+        $old = wp_basename($file);
+        if (preg_match('/^' . preg_quote($name, '/') . '(-\d+)?$/', preg_replace('/-scaled$/', '', pathinfo($old, PATHINFO_FILENAME)))) return $old;
+        $dir = dirname($file);
+        $new = wp_unique_filename($dir, $name . '.' . pathinfo($old, PATHINFO_EXTENSION));
+        if ($preview) return $new;
+
+        $base = pathinfo($new, PATHINFO_FILENAME);
+        $meta = wp_get_attachment_metadata($image_id, true);
+        $copies = [$old => $new];
+        if (is_array($meta)) {
+            foreach ((array) ($meta['sizes'] ?? []) as $key => $size) {
+                $from = wp_basename((string) ($size['file'] ?? ''));
+                /* One whose file is gone keeps its entry as it was. */
+                if ($from === '' || !is_file($dir . '/' . $from)) continue;
+                if (!isset($copies[$from])) {
+                    $end = preg_match('/-\d+x\d+(-\d+)?\.[A-Za-z0-9]+$/', $from, $m) ? $m[0] : '-' . sanitize_key($key) . '.' . pathinfo($from, PATHINFO_EXTENSION);
+                    $copies[$from] = $base . $end;
+                }
+                $meta['sizes'][$key]['file'] = $copies[$from];
+            }
+        }
+        $made = [];
+        foreach ($copies as $from => $to) {
+            if (file_exists($dir . '/' . $to) || !@copy($dir . '/' . $from, $dir . '/' . $to)) {
+                array_map('unlink', $made);
+                return new WP_Error('copy_failed', 'Could not write the renamed image file.');
+            }
+            $made[] = $dir . '/' . $to;
+        }
+
+        $relative = (string) get_post_meta($image_id, '_wp_attached_file', true);
+        $folder = strpos($relative, '/') !== false ? dirname($relative) . '/' : '';
+        /* Remember the old files first, so they are known whatever happens next. */
+        $kept = (array) (get_post_meta($image_id, self::OLD_FILES_META, true) ?: []);
+        foreach (array_keys($copies) as $from) $kept[] = $folder . $from;
+        update_post_meta($image_id, self::OLD_FILES_META, wp_slash(array_values(array_unique($kept))));
+        update_attached_file($image_id, $dir . '/' . $new);
+        if (is_array($meta)) {
+            $meta['file'] = $folder . $new;
+            wp_update_attachment_metadata($image_id, $meta);
+        }
+        clean_post_cache($image_id);
+        return $new;
+    }
+
+    /** An image deleted from the media library takes the files under its earlier names with it, as it did before they were renamed. */
+    public function delete_old_files($image_id)
+    {
+        $files = get_post_meta($image_id, self::OLD_FILES_META, true);
+        if (!is_array($files) || !$files) return;
+        global $wpdb;
+        $root = trailingslashit(wp_get_upload_dir()['basedir']);
+        foreach ($files as $relative) {
+            $path = $root . $relative;
+            /* Another media item may use the same file. */
+            $like = '%' . $wpdb->esc_like('"' . wp_basename($relative) . '"') . '%';
+            $used = $wpdb->get_var($wpdb->prepare(
+                "SELECT 1 FROM {$wpdb->postmeta} WHERE post_id <> %d AND ((meta_key = '_wp_attached_file' AND meta_value = %s)
+                    OR (meta_key = '_wp_attachment_metadata' AND meta_value LIKE %s AND meta_value LIKE %s)) LIMIT 1",
+                $image_id,
+                $relative,
+                $like,
+                '%' . $wpdb->esc_like(dirname($relative) . '/') . '%'
+            ));
+            if (!$used && is_file($path)) wp_delete_file_from_directory($path, $root);
+        }
     }
 
     /* ---- Orders --------------------------------------------------- */
