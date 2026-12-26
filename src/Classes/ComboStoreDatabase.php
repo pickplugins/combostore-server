@@ -282,7 +282,7 @@ class ComboStoreDatabase
         update_option('combo_store_shipping_schema', self::SHIPPING_SCHEMA_VERSION, false);
     }
 
-    const PRODUCTS_SCHEMA_VERSION = 6;
+    const PRODUCTS_SCHEMA_VERSION = 7;
 
     /**
      * v1: cstore_products.size_guide (JSON) for the product "Size Guide" addon.
@@ -291,6 +291,7 @@ class ComboStoreDatabase
      * v4: cstore_products.shipping_class (class id) for the product "Shipping" addon.
      * v5: cstore_products.seo (JSON) for the product "SEO Meta Data" addon.
      * v6: cstore_products.review_settings (JSON) for the product "Reviews" addon.
+     * v7: cstore_products_variations.downloads (JSON), a variation's own download files.
      * Only adds missing columns; the table is otherwise left as it is.
      */
     public function maybe_upgrade_products_schema()
@@ -335,6 +336,15 @@ class ComboStoreDatabase
         $has = $wpdb->get_var($wpdb->prepare("SHOW COLUMNS FROM $table LIKE %s", 'review_settings'));
         if (!$has) {
             $ok = $wpdb->query("ALTER TABLE $table ADD COLUMN review_settings LONGTEXT DEFAULT NULL AFTER seo");
+            if ($ok === false) return;
+        }
+
+        $table_variations = $wpdb->prefix . 'cstore_products_variations';
+        if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $table_variations)) !== $table_variations) return;
+
+        $has = $wpdb->get_var($wpdb->prepare("SHOW COLUMNS FROM $table_variations LIKE %s", 'downloads'));
+        if (!$has) {
+            $ok = $wpdb->query("ALTER TABLE $table_variations ADD COLUMN downloads LONGTEXT DEFAULT NULL");
             if ($ok === false) return;
         }
 
@@ -604,6 +614,7 @@ class ComboStoreDatabase
             license JSON DEFAULT NULL,
             subscription JSON DEFAULT NULL,
             meta JSON DEFAULT NULL,
+            downloads LONGTEXT DEFAULT NULL,
             UNIQUE KEY id (id)
 
         ) $charset_collate;";

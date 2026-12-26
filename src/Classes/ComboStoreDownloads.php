@@ -10,15 +10,17 @@ if (!defined('ABSPATH')) exit;  // if direct access
 
 	A product's files are its `downloads` attribute (cstore_products.downloads,
 	set in the dashboard from the media library - normally restricted uploads in
-	uploads/combostore). A customer may download them for each of their orders
+	uploads/combostore), unless the variation bought has its own
+	(cstore_products_variations.downloads, see sanitize_variation_downloads).
+	A customer may download them for each of their orders
 	that is completed or paid.
 
 	The storefront cannot attach the login token to a plain link, so each
 	download link is signed: it names the user, order and file, expires after
 	LINK_TTL, and carries an HMAC keyed with the site's auth salt. Opening it
 	re-checks everything - the order still belongs to that user and is still
-	completed/paid, and the file is still one of the order's products'
-	downloads - before the file is streamed.
+	completed/paid, and the file is still one of the downloads of
+	what was ordered - before the file is streamed.
 */
 class ComboStoreDownloads
 {
@@ -53,8 +55,47 @@ class ComboStoreDownloads
 		$table = $wpdb->prefix . 'cstore_products';
 
 		$raw = $wpdb->get_var($wpdb->prepare("SELECT downloads FROM $table WHERE product_id = %d LIMIT 1", $product_id));
-		$downloads = $raw ? json_decode($raw, true) : [];
 
+		return $this->existing_files($raw ? json_decode($raw, true) : []);
+	}
+
+
+	/**
+	 * A variation's own downloads as stored, or null when it has none and its
+	 * product's apply: { enable, files: [{ id, title, src, mime, restricted }] }.
+	 * `enable` off means no files, even when the product has some.
+	 */
+	static function sanitize_variation_downloads($raw)
+	{
+		$option = ComboStoreProduct::variation_option($raw);
+		if ($option === null) return null;
+
+		$files = [];
+		foreach ((array) ($option['files'] ?? []) as $file) {
+			$file_id = is_array($file) ? absint($file['id'] ?? 0) : 0;
+			if (!$file_id) continue;
+
+			$files[$file_id] = [
+				'id'         => $file_id,
+				'title'      => sanitize_text_field($file['title'] ?? ''),
+				'src'        => esc_url_raw($file['src'] ?? ''),
+				'mime'       => sanitize_text_field($file['mime'] ?? ''),
+				'restricted' => !empty($file['restricted']),
+			];
+		}
+
+		return [
+			'enable' => filter_var($option['enable'], FILTER_VALIDATE_BOOLEAN),
+			'files'  => array_values($files),
+		];
+	}
+
+
+	/**
+	 * [{ id, title }] of the picked files that are still in the media library.
+	 */
+	private function existing_files($downloads)
+	{
 		$files = [];
 		foreach ((array) $downloads as $download) {
 			$file_id = isset($download['id']) ? absint($download['id']) : 0;
@@ -71,40 +112,58 @@ class ComboStoreDownloads
 
 
 	/**
-	 * The order's line items resolved to parent products (older orders saved
-	 * a variation's id as the product id).
+	 * The files an order's line items give, each once: a variation's own when
+	 * it has them (which can be none), otherwise the product's. Older orders
+	 * saved a variation's id as the product id.
 	 *
-	 * @return int[] Distinct product ids.
+	 * @return array [{ id, title, product_id, variation_title }] variation_title
+	 *               is '' for the product's files.
 	 */
-	function get_order_product_ids($order_id)
+	function get_order_files($order_id)
 	{
 		global $wpdb;
 		$table = $wpdb->prefix . 'cstore_order_items';
 
 		$items = $wpdb->get_results($wpdb->prepare("SELECT product_id, variation_id FROM $table WHERE order_id = %d", $order_id), ARRAY_A);
-		$licenses = new ComboStoreLicenses();
+		$variations_table = $wpdb->prefix . 'cstore_products_variations';
 
-		$product_ids = [];
+		$files = [];
 		foreach ((array) $items as $item) {
 			$product_id = absint($item['product_id']);
 			$variation_id = absint($item['variation_id']);
 
-			$variation = $variation_id ? $licenses->get_variation($variation_id) : null;
+			/* SELECT *: `downloads` may be missing if the table could not be upgraded. */
+			$variation = $variation_id ? $wpdb->get_row($wpdb->prepare("SELECT * FROM $variations_table WHERE id = %d", $variation_id), ARRAY_A) : null;
 			if ($variation && absint($variation['product_id'])) {
 				$product_id = absint($variation['product_id']);
 			}
 
-			if ($product_id) $product_ids[$product_id] = $product_id;
+			if (!$product_id) continue;
+
+			$own = $variation ? self::sanitize_variation_downloads($variation['downloads'] ?? null) : null;
+			if ($own === null) {
+				$item_files = $this->get_product_downloads($product_id);
+			} else {
+				$item_files = $own['enable'] ? $this->existing_files($own['files']) : [];
+			}
+
+			foreach ($item_files as $file) {
+				if (isset($files[$file['id']])) continue;
+				$files[$file['id']] = $file + [
+					'product_id'      => $product_id,
+					'variation_title' => $own !== null ? (string) $variation['title'] : '',
+				];
+			}
 		}
 
-		return array_values($product_ids);
+		return array_values($files);
 	}
 
 
 	/**
 	 * Downloads for one order, with signed links for $user_id.
 	 *
-	 * @return array [{ order_id, product_id, product_title, file_id, title, mime, size, extension, url, expires }]
+	 * @return array [{ order_id, product_id, product_title, variation_title, file_id, title, mime, size, extension, url, expires }]
 	 */
 	function get_order_downloads($order, $user_id)
 	{
@@ -114,30 +173,25 @@ class ComboStoreDownloads
 		if (!$this->order_is_downloadable($order)) return [];
 
 		$rows = [];
-		$seen = [];
 
-		foreach ($this->get_order_product_ids($order_id) as $product_id) {
-			foreach ($this->get_product_downloads($product_id) as $file) {
-				if (isset($seen[$file['id']])) continue;
-				$seen[$file['id']] = true;
+		foreach ($this->get_order_files($order_id) as $file) {
+			$path = get_attached_file($file['id']);
+			$link = $this->signed_url($user_id, $order_id, $file['id']);
 
-				$path = get_attached_file($file['id']);
-				$link = $this->signed_url($user_id, $order_id, $file['id']);
-
-				$rows[] = [
-					'order_id'      => $order_id,
-					'product_id'    => $product_id,
-					'product_title' => get_the_title($product_id),
-					'file_id'       => $file['id'],
-					'title'         => $file['title'],
-					'mime'          => get_post_mime_type($file['id']),
-					'size'          => ($path && file_exists($path)) ? filesize($path) : null,
-					'extension'     => $path ? strtolower(pathinfo($path, PATHINFO_EXTENSION)) : '',
-					'restricted'    => (bool) get_post_meta($file['id'], '_combostore_secure', true),
-					'url'           => $link['url'],
-					'expires'       => $link['expires'],
-				];
-			}
+			$rows[] = [
+				'order_id'        => $order_id,
+				'product_id'      => $file['product_id'],
+				'product_title'   => get_the_title($file['product_id']),
+				'variation_title' => $file['variation_title'],
+				'file_id'         => $file['id'],
+				'title'           => $file['title'],
+				'mime'            => get_post_mime_type($file['id']),
+				'size'            => ($path && file_exists($path)) ? filesize($path) : null,
+				'extension'       => $path ? strtolower(pathinfo($path, PATHINFO_EXTENSION)) : '',
+				'restricted'      => (bool) get_post_meta($file['id'], '_combostore_secure', true),
+				'url'             => $link['url'],
+				'expires'         => $link['expires'],
+			];
 		}
 
 		return $rows;
@@ -239,13 +293,7 @@ class ComboStoreDownloads
 			return new \WP_Error('forbidden', 'Downloads are available once the order is paid.', ['status' => 403]);
 		}
 
-		$allowed = false;
-		foreach ($this->get_order_product_ids($order_id) as $product_id) {
-			foreach ($this->get_product_downloads($product_id) as $file) {
-				if ($file['id'] === $file_id) $allowed = true;
-			}
-		}
-		if (!$allowed) {
+		if (!in_array($file_id, array_column($this->get_order_files($order_id), 'id'), true)) {
 			return new \WP_Error('forbidden', 'This file is no longer part of your order.', ['status' => 403]);
 		}
 

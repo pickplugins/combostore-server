@@ -12036,7 +12036,10 @@ class ComboStoreRest
                 die(wp_json_encode($response));
             }
 
-            $variations = $ComboStoreProduct->get_variations(['product_id' => $postData->ID]);
+            $variations = $ComboStoreProduct->get_variations([
+                'product_id'     => $postData->ID,
+                'with_downloads' => $this->is_product_staff($request),
+            ]);
 
 
             $sale_price = !empty($product_data['sale_price']) ? ($product_data['sale_price']) : 0;
@@ -19205,6 +19208,22 @@ class ComboStoreRest
 
 
         die(wp_json_encode($response));
+    }
+
+    /**
+     * Whether the request comes from someone who works with products: an
+     * administrator, a store manager or a role that may view or edit them.
+     */
+    private function is_product_staff($request)
+    {
+        if (!$request->get_header('Authorization')) return false;
+
+        $auth = $this->license_request_user($request);
+        if (is_wp_error($auth)) return false;
+
+        return $auth['is_staff']
+            || $auth['user']->has_cap(ComboStoreRolePermissions::cap('view', 'products'))
+            || $auth['user']->has_cap(ComboStoreRolePermissions::cap('edit', 'products'));
     }
 
     /**

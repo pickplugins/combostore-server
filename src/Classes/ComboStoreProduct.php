@@ -818,6 +818,16 @@ class ComboStoreProduct
         /* Ids still free to reuse. The editor numbers new combinations 1, 2, 3..., so only ids this product owns count. */
         $own_ids = array_flip(array_map('absint', (array) $wpdb->get_col($wpdb->prepare("SELECT id FROM $table WHERE product_id = %d", $product_id))));
 
+        /*
+            Each variation's saved download files. get_product leaves them out
+            for anyone but product staff, so a variation sent without the key
+            keeps what it had. Null when the column could not be added.
+        */
+        $saved_downloads = null;
+        if ($wpdb->get_var($wpdb->prepare("SHOW COLUMNS FROM $table LIKE %s", 'downloads'))) {
+            $saved_downloads = array_column((array) $wpdb->get_results($wpdb->prepare("SELECT id, downloads FROM $table WHERE product_id = %d", $product_id), ARRAY_A), 'downloads', 'id');
+        }
+
         $this->delete_product_variations($product_id);
 
 
@@ -910,6 +920,16 @@ class ComboStoreProduct
                 unset($own_ids[$variation_id]);
                 $data['id'] = $variation_id;
                 $format[] = '%d';
+            }
+
+            if ($saved_downloads !== null) {
+                if (array_key_exists('downloads', $variation)) {
+                    $downloads = ComboStoreDownloads::sanitize_variation_downloads($variation['downloads']);
+                    $data['downloads'] = $downloads !== null ? wp_json_encode($downloads) : null;
+                } else {
+                    $data['downloads'] = isset($data['id']) ? ($saved_downloads[$variation_id] ?? null) : null;
+                }
+                $format[] = '%s';
             }
 
             $wpdb->insert($table, $data, $format);
@@ -1161,6 +1181,11 @@ class ComboStoreProduct
     }
 
 
+    /**
+     * A product's variations. Their download files are left out unless
+     * `with_downloads` is set: the product routes are public, and the names
+     * and URLs of paid files should not be.
+     */
     function get_variations($prams)
     {
 
@@ -1181,6 +1206,9 @@ class ComboStoreProduct
 
         $order_items = $wpdb->get_results($query);
 
+        if (empty($prams['with_downloads'])) {
+            foreach ((array) $order_items as $variation) unset($variation->downloads);
+        }
 
         return $order_items;
     }
