@@ -473,8 +473,8 @@ class ComboStoreLicenses
 
     /**
      * Work out which product / variation an order line is, and the license
-     * attribute that applies to it: the variation's own when it has licensing
-     * enabled, otherwise the parent product's.
+     * attribute that applies to it: the variation's own when it has one (which
+     * can be "no license"), otherwise the parent product's.
      *
      * The settings always come from the catalogue, never from the cart item: a
      * cart is built in the shopper's browser, so a `license` sent with it could
@@ -500,13 +500,10 @@ class ComboStoreLicenses
 
         if (!$product_id) return null;
 
-        $settings = null;
-        if ($variation && isset($variation['license'])) {
-            $settings = $this->normalize_license_settings($variation['license']);
-        }
-        if (!$settings) {
-            $settings = $this->get_product_license_settings($product_id);
-        }
+        $own = $variation ? ComboStoreProduct::variation_option($variation['license'] ?? null) : null;
+        $settings = $own !== null
+            ? $this->normalize_license_settings($own)
+            : $this->get_product_license_settings($product_id);
         if (!$settings) return null;
 
         return [

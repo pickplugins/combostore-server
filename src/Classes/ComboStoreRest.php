@@ -13205,9 +13205,11 @@ class ComboStoreRest
      * - bargain / pay what you want: the shopper picks the price, so it only
      *   has to reach the product's minimum;
      * - a "subscription" line of a product with subscriptions on: each of the
-     *   above less the product's subscribe discount (lib/subscriptionCart.js);
-     * - a setup-fee line (product 0, meta.setup_fee_for): that product's setup
-     *   fee, and every subscribed line whose product has a fee needs one.
+     *   above less the subscribe discount (lib/subscriptionCart.js) - the
+     *   variation's own when it has one, else the product's;
+     * - a setup-fee line (product 0, meta.setup_fee_for and, from newer
+     *   storefronts, setup_fee_variation): that subscription's setup fee, and
+     *   every subscribed line with a fee needs one.
      *
      * Prices come from cstore_products / cstore_products_variations, never
      * the body. Unknown or unpublished products are errors.
@@ -13241,8 +13243,9 @@ class ComboStoreRest
             }
             return $products[$id];
         };
-        $subscription_of = function ($row) {
-            $s = json_decode((string) ($row['subscription'] ?? ''), true);
+        $subscription_of = function ($row, $variation) {
+            $s = $variation ? ComboStoreProduct::variation_option($variation['subscription']) : null;
+            if ($s === null) $s = json_decode((string) ($row['subscription'] ?? ''), true);
             if (!is_array($s) || empty($s['enable']) || $s['enable'] === 'false') return null;
             return [
                 'discount'  => min(100, max(0, (float) ($s['discount'] ?? 0))),
@@ -13250,8 +13253,8 @@ class ComboStoreRest
             ];
         };
 
-        $fees_owed = [];   // product_id => setup fee, per subscribed line
-        $fees_sent = [];   // product_id => [prices]
+        $fees_owed = [];   // [product_id, variation_id, fee] per subscribed line
+        $fees_sent = [];   // "product:variation" (or "product" from an older storefront) => [lines]
 
         foreach ($lines as $index => $line) {
             if (!is_array($line)) {
@@ -13276,7 +13279,8 @@ class ComboStoreRest
                     $out['errors'][] = 'Your cart has an item that is not a product.';
                     continue;
                 }
-                $fees_sent[$fee_for][] = ['index' => $index, 'price' => $sent, 'quantity' => $quantity, 'title' => $title];
+                $fee_key = isset($line['meta']['setup_fee_variation']) ? $fee_for . ':' . absint($line['meta']['setup_fee_variation']) : (string) $fee_for;
+                $fees_sent[$fee_key][] = ['index' => $index, 'price' => $sent, 'quantity' => $quantity, 'title' => $title];
                 continue;
             }
 
@@ -13286,18 +13290,11 @@ class ComboStoreRest
                 continue;
             }
 
-            $subscription = ($line['purchase_type'] ?? '') === 'subscription' ? $subscription_of($product) : null;
-            $discounted = function ($price) use ($subscription, $money) {
-                return $subscription ? $money((float) $price * (1 - $subscription['discount'] / 100)) : $money($price);
-            };
-
-            $accepted = [];      // exact unit prices that are right
-            $minimum = null;     // or: any price at or above this
-
+            $variation = null;
             if ($variation_id) {
                 if (!isset($variations[$variation_id])) {
                     $variations[$variation_id] = $wpdb->get_row($wpdb->prepare(
-                        "SELECT id, product_id, regular_price, sale_price FROM {$wpdb->prefix}cstore_products_variations WHERE id = %d",
+                        "SELECT id, product_id, regular_price, sale_price, subscription FROM {$wpdb->prefix}cstore_products_variations WHERE id = %d",
                         $variation_id
                     ), ARRAY_A) ?: null;
                 }
@@ -13306,6 +13303,17 @@ class ComboStoreRest
                     $out['errors'][] = ($title !== '' ? $title . ' is' : 'An item in your cart is') . ' no longer available.';
                     continue;
                 }
+            }
+
+            $subscription = ($line['purchase_type'] ?? '') === 'subscription' ? $subscription_of($product, $variation) : null;
+            $discounted = function ($price) use ($subscription, $money) {
+                return $subscription ? $money((float) $price * (1 - $subscription['discount'] / 100)) : $money($price);
+            };
+
+            $accepted = [];      // exact unit prices that are right
+            $minimum = null;     // or: any price at or above this
+
+            if ($variation) {
                 $accepted[] = (float) $variation['sale_price'] > 0 ? $variation['sale_price'] : $variation['regular_price'];
             } else {
                 $type = (string) $product['price_type'];
@@ -13357,32 +13365,31 @@ class ComboStoreRest
             $out['subtotal'] += $right * $quantity;
 
             if ($subscription && $subscription['setup_fee'] > 0) {
-                $fees_owed[$product_id][] = $money($subscription['setup_fee']);
+                $fees_owed[] = [$product_id, $variation_id, $money($subscription['setup_fee'])];
             }
         }
 
-        /* Setup fees: one per subscribed line, at the product's fee; a missing one is a changed total. */
-        foreach ($fees_owed as $product_id => $owed) {
-            $sent_fees = $fees_sent[$product_id] ?? [];
-            foreach ($owed as $i => $fee) {
-                $got = $sent_fees[$i] ?? null;
-                if (!$got || abs($got['price'] - $fee) >= 0.01 || $got['quantity'] !== 1) {
-                    $out['changed'][] = [
-                        'index'        => $got ? $got['index'] : -1,
-                        'product_id'   => 0,
-                        'variation_id' => 0,
-                        'title'        => $got ? $got['title'] : 'Setup fee',
-                        'sent'         => $got ? $got['price'] : 0,
-                        'price'        => $fee,
-                        'setup_fee_for' => $product_id,
-                    ];
-                }
-                $out['subtotal'] += $fee;
+        /* Setup fees: one per subscribed line, at its subscription's fee; a missing one is a changed total. */
+        foreach ($fees_owed as [$product_id, $variation_id, $fee]) {
+            $fee_key = $product_id . ':' . $variation_id;
+            if (empty($fees_sent[$fee_key])) $fee_key = (string) $product_id;
+            $got = !empty($fees_sent[$fee_key]) ? array_shift($fees_sent[$fee_key]) : null;
+            if (!$got || abs($got['price'] - $fee) >= 0.01 || $got['quantity'] !== 1) {
+                $out['changed'][] = [
+                    'index'        => $got ? $got['index'] : -1,
+                    'product_id'   => 0,
+                    'variation_id' => 0,
+                    'title'        => $got ? $got['title'] : 'Setup fee',
+                    'sent'         => $got ? $got['price'] : 0,
+                    'price'        => $fee,
+                    'setup_fee_for' => $product_id,
+                    'setup_fee_variation' => $variation_id,
+                ];
             }
-            unset($fees_sent[$product_id]);
+            $out['subtotal'] += $fee;
         }
         /* A fee line for nothing subscribed only overcharges - refuse it as an invalid cart. */
-        if ($fees_sent) {
+        if (array_filter($fees_sent)) {
             $out['errors'][] = 'Your cart has a setup fee for an item that is not a subscription.';
         }
 

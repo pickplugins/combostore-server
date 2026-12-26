@@ -321,14 +321,23 @@ if($by == 'order_id'){
 
 
     /**
-     * The product's subscribe option, or null when it has none:
+     * The subscribe option of a product, or of its variation when that has its
+     * own (which can be "none"); null when there is none:
      * { interval, interval_count, setup_fee, discount }.
      */
-    function get_product_subscription_settings($product_id)
+    function get_product_subscription_settings($product_id, $variation_id = 0)
     {
         global $wpdb;
-        $raw = $wpdb->get_var($wpdb->prepare("SELECT subscription FROM {$wpdb->prefix}cstore_products WHERE product_id = %d LIMIT 1", $product_id));
-        $settings = $raw ? json_decode($raw, true) : null;
+        $settings = $variation_id ? ComboStoreProduct::variation_option($wpdb->get_var($wpdb->prepare(
+            "SELECT subscription FROM {$wpdb->prefix}cstore_products_variations WHERE id = %d AND product_id = %d",
+            $variation_id,
+            $product_id
+        ))) : null;
+
+        if ($settings === null) {
+            $raw = $wpdb->get_var($wpdb->prepare("SELECT subscription FROM {$wpdb->prefix}cstore_products WHERE product_id = %d LIMIT 1", $product_id));
+            $settings = $raw ? json_decode($raw, true) : null;
+        }
 
         if (!is_array($settings) || empty($settings['enable']) || in_array($settings['enable'], ['false', '0', 0], true)) {
             return null;
@@ -456,7 +465,7 @@ if($by == 'order_id'){
                 if (!$product_id) continue;
 
                 /* The cycle comes from the catalogue, never from the cart. */
-                $settings = $this->get_product_subscription_settings($product_id);
+                $settings = $this->get_product_subscription_settings($product_id, $variation_id);
                 if (!$settings) continue;
 
                 $group = $product_id . ':' . $variation_id;
@@ -590,7 +599,7 @@ if($by == 'order_id'){
                     continue;
                 }
 
-                $settings = $this->get_product_subscription_settings($product_id);
+                $settings = $this->get_product_subscription_settings($product_id, $variation_id);
                 $quantity = max(1, absint($item['quantity']));
                 $pending[] = [
                     'product_id'     => $product_id,

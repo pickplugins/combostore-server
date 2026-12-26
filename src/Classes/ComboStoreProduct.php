@@ -781,6 +781,28 @@ class ComboStoreProduct
         // }
     }
 
+    /**
+     * A variation's own `license` / `subscription` setting as an array, or
+     * null when it has none and its product's applies. An array whose
+     * `enable` is off means "none", even when the product has one. Decodes
+     * more than once: a value saved back as the API returned it (a JSON
+     * string) would otherwise be stored encoded twice.
+     */
+    static function variation_option($raw)
+    {
+        for ($i = 0; $i < 3 && is_string($raw); $i++) {
+            $raw = json_decode($raw, true);
+        }
+        if (is_object($raw)) $raw = (array) $raw;
+
+        return is_array($raw) && array_key_exists('enable', $raw) ? $raw : null;
+    }
+
+    /**
+     * Replaces the product's variations with the ones given. Those that were
+     * already the product's keep their id: carts, orders, licenses and
+     * subscriptions point at it, and a new id on every save cut that link.
+     */
     function update_product_variations($prams)
     {
 
@@ -792,6 +814,9 @@ class ComboStoreProduct
         $table = $wpdb->prefix . "cstore_products_variations";
 
 
+
+        /* Ids still free to reuse. The editor numbers new combinations 1, 2, 3..., so only ids this product owns count. */
+        $own_ids = array_flip(array_map('absint', (array) $wpdb->get_col($wpdb->prepare("SELECT id FROM $table WHERE product_id = %d", $product_id))));
 
         $this->delete_product_variations($product_id);
 
@@ -818,8 +843,10 @@ class ComboStoreProduct
             $backorders = isset($variation['backorders'])        ? sanitize_text_field($variation['backorders'])        : 'no';
             $shipping_class = isset($variation['shipping_class'])        ? sanitize_text_field($variation['shipping_class'])        : '';
             $attributes = isset($variation['attributes'])        ? wp_json_encode($variation['attributes'])        : null;
-            $license = isset($variation['license'])        ? wp_json_encode($variation['license'])        : null;
-            $subscription = isset($variation['subscription'])        ? wp_json_encode($variation['subscription'])        : null;
+            $license = self::variation_option($variation['license'] ?? null);
+            $license = $license !== null ? wp_json_encode($license) : null;
+            $subscription = self::variation_option($variation['subscription'] ?? null);
+            $subscription = $subscription !== null ? wp_json_encode($subscription) : null;
             $meta = isset($variation['meta'])        ? wp_json_encode($variation['meta'])        : null;
 
 
@@ -878,6 +905,12 @@ class ComboStoreProduct
                 '%s', // meta
             );
 
+            $variation_id = absint($variation['id'] ?? 0);
+            if ($variation_id && isset($own_ids[$variation_id])) {
+                unset($own_ids[$variation_id]);
+                $data['id'] = $variation_id;
+                $format[] = '%d';
+            }
 
             $wpdb->insert($table, $data, $format);
 
