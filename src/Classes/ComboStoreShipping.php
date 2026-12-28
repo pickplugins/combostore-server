@@ -24,7 +24,7 @@ class ComboStoreShipping
 
 
         $name          = isset($params['name']) ? sanitize_text_field($params['name']) : '';
-        $description          = isset($params['description']) ? sanitize_text_field($params['description']) : '';
+        $description          = isset($params['description']) ? wp_kses_post($params['description']) : '';
         $region        = isset($params['region']) ? sanitize_text_field($params['region']) : null;
         $status    = isset($params['status']) ? sanitize_text_field($params['status']) : '';
         $countries = isset($params['countries']) ? wp_json_encode($params['countries']) : null;
@@ -151,7 +151,7 @@ class ComboStoreShipping
         $name          = isset($params['name']) ? sanitize_text_field($params['name']) : '';
         $type          = isset($params['type']) ? sanitize_text_field($params['type']) : '';
         $amount          = isset($params['amount']) ? sanitize_text_field($params['amount']) : 0;
-        $description        = isset($params['description']) ? sanitize_text_field($params['description']) : '';
+        $description        = isset($params['description']) ? wp_kses_post($params['description']) : '';
         $states        = isset($params['states']) ? wp_json_encode($params['states']) : null;
         $settings        = isset($params['settings']) ? wp_json_encode($params['settings']) : null;
         $priority        = isset($params['priority']) ? sanitize_text_field($params['priority']) : 1;
@@ -712,7 +712,7 @@ class ComboStoreShipping
         $order_id      = isset($params['id']) ? intval($params['id']) : 0;
 
         $name          = isset($params['name']) ? sanitize_text_field($params['name']) : '';
-        $description          = isset($params['description']) ? sanitize_text_field($params['description']) : '';
+        $description          = isset($params['description']) ? wp_kses_post($params['description']) : '';
         $region        = isset($params['region']) ? sanitize_text_field($params['region']) : null;
         $status    = isset($params['status']) ? sanitize_text_field($params['status']) : '';
         $countries = isset($params['countries']) ? wp_json_encode($params['countries']) : null;
@@ -772,7 +772,7 @@ class ComboStoreShipping
         $name          = isset($params['name']) ? sanitize_text_field($params['name']) : '';
         $type          = isset($params['type']) ? sanitize_text_field($params['type']) : '';
         $amount          = isset($params['amount']) ? sanitize_text_field($params['amount']) : 0;
-        $description        = isset($params['description']) ? sanitize_text_field($params['description']) : '';
+        $description        = isset($params['description']) ? wp_kses_post($params['description']) : '';
         $states        = isset($params['states']) ? wp_json_encode($params['states']) : null;
         $settings        = isset($params['settings']) ? wp_json_encode($params['settings']) : null;
         $priority        = isset($params['priority']) ? sanitize_text_field($params['priority']) : 1;
@@ -971,6 +971,8 @@ class ComboStoreShipping
             }
         }
 
+
+
         /*
      * ---------------------------------------------------------
      * 4. Return methods
@@ -989,8 +991,13 @@ class ComboStoreShipping
      * ---------------------------------------------------------
      */
         $items = isset($params['items']) && is_array($params['items']) ? $params['items'] : [];
+
+
+
         $subtotal = isset($params['subtotal']) ? max(0, (float) $params['subtotal']) : 0;
         $available_methods = ComboStoreShippingClasses::with_class_charges($available_methods, $items, $subtotal);
+
+
 
         $response['methods'] = $available_methods;
 
