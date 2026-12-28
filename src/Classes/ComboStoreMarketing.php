@@ -39,7 +39,7 @@ use Firebase\JWT\Key;
  * through the store's selected SMTP server (Settings > API Keys > SMTP,
  * ComboStoreSmtp) when the mailer is "store", or through wp_mail when it is
  * "wordpress". SMS goes through
- * the configured provider: bulksmsbd, twilio, or a custom HTTP API.
+ * the configured provider: bulksmsbd, giosms, twilio, or a custom HTTP API.
  *
  * Credentials never leave the server: get_marketing_settings blanks secrets
  * and reports has_* flags; a blank secret in update_marketing_settings keeps
@@ -114,6 +114,7 @@ class ComboStoreMarketing
     const SECRETS = [
         'smtp.password'        => 'has_smtp_password',
         'bulksmsbd.api_key'    => 'has_bulksmsbd_api_key',
+        'giosms.api_key'       => 'has_giosms_api_key',
         'twilio.auth_token'    => 'has_twilio_auth_token',
         'whatsapp.access_token' => 'has_whatsapp_access_token',
         'whatsapp.app_secret'   => 'has_whatsapp_app_secret',
@@ -1526,6 +1527,11 @@ class ComboStoreMarketing
             if (trim((string) $c->body) === '') return 'The SMS has no text.';
             $provider = $this->sms_provider();
             if (!$provider) return 'Choose an SMS provider in Marketing settings first.';
+            if ($provider === 'giosms') {
+                $gs = $this->sms_settings();
+                if ($gs['giosms']['api_key'] === '') return 'Add your GioSMS API key in Marketing settings first.';
+                if ($gs['sms']['sender_id'] === '') return 'Add your GioSMS sender ID in Marketing settings first.';
+            }
         }
         return null;
     }
@@ -1834,6 +1840,8 @@ class ComboStoreMarketing
             'smtp' => ['host' => '', 'port' => 587, 'encryption' => 'tls', 'auth' => true, 'username' => '', 'password' => ''],
             'sms' => ['provider' => '', 'sender_id' => '', 'country_code' => '', 'batch_size' => 50, 'footer' => ''],
             'bulksmsbd' => ['api_key' => ''],
+            /* message_type: what campaigns are sent as. GioSMS takes offers only as promotional. */
+            'giosms' => ['api_key' => '', 'message_type' => 'promotional'],
             /* WhatsApp Business Platform (Meta Cloud API). verify_token is ours, made up once, for the webhook. */
             'whatsapp' => ['phone_number_id' => '', 'waba_id' => '', 'access_token' => '', 'app_secret' => '', 'verify_token' => '', 'api_version' => self::WA_API_VERSION, 'batch_size' => 50],
             'twilio' => ['account_sid' => '', 'auth_token' => '', 'from' => '', 'messaging_service_sid' => ''],
@@ -1936,7 +1944,7 @@ class ComboStoreMarketing
         $sms = $in('sms');
         if ($sms) {
             $out['sms'] = [
-                'provider' => in_array($sms['provider'] ?? '', ['bulksmsbd', 'twilio', 'http'], true) ? $sms['provider'] : '',
+                'provider' => in_array($sms['provider'] ?? '', ['bulksmsbd', 'giosms', 'twilio', 'http'], true) ? $sms['provider'] : '',
                 'sender_id' => $text($sms['sender_id'] ?? '', 50),
                 'country_code' => preg_replace('/\D+/', '', (string) ($sms['country_code'] ?? '')),
                 'batch_size' => min(500, max(1, absint($sms['batch_size'] ?? 50))),
@@ -1946,6 +1954,13 @@ class ComboStoreMarketing
         $bulk = $in('bulksmsbd');
         if ($bulk) {
             $out['bulksmsbd'] = ['api_key' => (string) ($bulk['api_key'] ?? '') !== '' ? $text($bulk['api_key']) : $current['bulksmsbd']['api_key']];
+        }
+        $gio = $in('giosms');
+        if ($gio) {
+            $out['giosms'] = [
+                'api_key' => (string) ($gio['api_key'] ?? '') !== '' ? preg_replace('/\s+/', '', $text($gio['api_key'])) : $current['giosms']['api_key'],
+                'message_type' => ($gio['message_type'] ?? '') === 'transactional' ? 'transactional' : 'promotional',
+            ];
         }
         $wa = $in('whatsapp');
         if ($wa) {
@@ -2091,6 +2106,8 @@ class ComboStoreMarketing
                     $wpdb->query("UPDATE {$t['messages']} SET status = 'sending' WHERE id IN ({$this->in_ids(array_map(function ($r) { return (int) $r->id; }, $rows))})");
 
                     $mailer = null;
+                    /* GioSMS promotional: text => rows, sent together after the loop (see send_giosms_promotional). */
+                    $grouped = $c->channel === 'sms' && $this->giosms_promotional() ? [] : null;
                     foreach ($rows as $r) {
                         $now = $this->now();
                         $allowed = $this->sendable_statuses($c);
@@ -2114,18 +2131,27 @@ class ComboStoreMarketing
                             }
                             $r->extra = $cart;
                         }
+                        if ($grouped !== null) {
+                            $grouped[$this->render_sms($c, $r)][] = $r;
+                            continue;
+                        }
                         $res = $c->channel === 'sms'
                             ? $this->send_sms_message($c, $r, $r->to_addr)
                             : ($c->channel === 'whatsapp'
                                 ? $this->send_whatsapp_message($c, $r, $r->to_addr)
                                 : $this->send_email_message($c, $r, $r->to_addr, (int) $r->id, false, $mailer));
 
-                        $wpdb->update($t['messages'], $res['ok']
-                            ? ['status' => 'sent', 'sent_at' => $now, 'error' => '', 'provider_ref' => mb_substr((string) ($res['ref'] ?? ''), 0, 190)]
-                            : ['status' => 'failed', 'error' => mb_substr((string) $res['error'], 0, 500)], ['id' => (int) $r->id]);
-                        if ($res['ok']) $wpdb->update($t['contacts'], ['last_sent_at' => $now], ['id' => (int) $r->contact_id]);
+                        $this->save_send_result($r, $res, $now);
                         $processed++;
 
+                        if (microtime(true) - $start >= $seconds) break;
+                    }
+                    foreach ((array) $grouped as $text => $group) {
+                        $results = $this->send_giosms_promotional((string) $text, $group);
+                        foreach ($group as $r) {
+                            $this->save_send_result($r, $results[(int) $r->id], $this->now());
+                            $processed++;
+                        }
                         if (microtime(true) - $start >= $seconds) break;
                     }
                     if ($mailer && method_exists($mailer, 'smtpClose')) $mailer->smtpClose();
@@ -2139,6 +2165,17 @@ class ComboStoreMarketing
             $wpdb->query($wpdb->prepare('SELECT RELEASE_LOCK(%s)', self::LOCK));
         }
         return $processed;
+    }
+
+    /** Record what the provider answered for one queued message. */
+    private function save_send_result($r, $res, $now)
+    {
+        global $wpdb;
+        $t = $this->tables();
+        $wpdb->update($t['messages'], $res['ok']
+            ? ['status' => 'sent', 'sent_at' => $now, 'error' => '', 'provider_ref' => mb_substr((string) ($res['ref'] ?? ''), 0, 190)]
+            : ['status' => 'failed', 'error' => mb_substr((string) $res['error'], 0, 500)], ['id' => (int) $r->id]);
+        if ($res['ok']) $wpdb->update($t['contacts'], ['last_sent_at' => $now], ['id' => (int) $r->contact_id]);
     }
 
 
@@ -2391,6 +2428,83 @@ class ComboStoreMarketing
         return (string) $this->sms_settings()['sms']['provider'];
     }
 
+    /** Whether SMS campaigns go out through GioSMS as promotional messages. */
+    private function giosms_promotional()
+    {
+        $s = $this->sms_settings();
+        return $s['sms']['provider'] === 'giosms' && $s['giosms']['message_type'] !== 'transactional';
+    }
+
+    /**
+     * One GioSMS request (giosms.com/docs/api). A timeout, 409, 429 or 5xx is
+     * tried once more: the Idempotency-Key makes GioSMS answer a repeat with the
+     * first result, so nobody is texted twice.
+     */
+    private function giosms_request($path, $body, $idempotency_key)
+    {
+        $s = $this->sms_settings();
+        if ($s['giosms']['api_key'] === '') return ['ok' => false, 'error' => 'GioSMS API key is not set'];
+        if ($s['sms']['sender_id'] === '') return ['ok' => false, 'error' => 'GioSMS sender ID is not set'];
+
+        $args = [
+            'timeout' => 30,
+            'headers' => [
+                'Authorization' => 'Bearer ' . $s['giosms']['api_key'],
+                'Idempotency-Key' => $idempotency_key,
+                'Content-Type' => 'application/json',
+                'Accept' => 'application/json',
+            ],
+            'body' => wp_json_encode($body),
+        ];
+        for ($try = 1; ; $try++) {
+            $res = wp_remote_post('https://giosms.com' . $path, $args);
+            $code = is_wp_error($res) ? 0 : (int) wp_remote_retrieve_response_code($res);
+            if ($try > 1 || !($code === 0 || $code === 409 || $code === 429 || $code >= 500)) break;
+            sleep(min(5, max(1, (int) ($code ? wp_remote_retrieve_header($res, 'retry-after') : 1))));
+        }
+        if (is_wp_error($res)) return ['ok' => false, 'error' => $res->get_error_message()];
+
+        $json = json_decode(wp_remote_retrieve_body($res), true);
+        $data = is_array($json['data'] ?? null) ? $json['data'] : [];
+        if ($code >= 200 && $code < 300 && $data) {
+            return ['ok' => true, 'error' => '', 'ref' => (string) ($data['batchIds'][0] ?? $data['batch_id'] ?? $data['message_id'] ?? '')];
+        }
+        /* v2 answers {error: {code, message, errors}}, v1 {success, message, errors}. */
+        $err = is_array($json['error'] ?? null) ? $json['error'] : (is_array($json) ? $json : []);
+        $details = [];
+        if (is_array($err['errors'] ?? null)) array_walk_recursive($err['errors'], function ($m) use (&$details) { $details[] = (string) $m; });
+        return ['ok' => false, 'error' => 'GioSMS: ' . ($details ? implode(' ', $details) : (string) ($err['message'] ?? 'answered ' . $code))];
+    }
+
+    /**
+     * Send one text to many contacts as a GioSMS promotional message.
+     *
+     * GioSMS's v2 API refuses promotional texts; its v1 API takes them and makes
+     * each request a Campaign that GioSMS approves before it goes out. So
+     * contacts who get the same text share one request instead of needing an
+     * approval each. Answers [message id => result].
+     */
+    private function send_giosms_promotional($text, $rows)
+    {
+        $out = [];
+        $to = [];
+        foreach ($rows as $r) {
+            /* v1 skips a bad number without saying which, so catch them here. */
+            if (preg_match('/^(\+?880|0)?1[3-9]\d{8}$/', (string) $r->to_addr)) $to[(int) $r->id] = $r->to_addr;
+            else $out[(int) $r->id] = ['ok' => false, 'error' => 'Not a Bangladeshi mobile number'];
+        }
+        if (!$to) return $out;
+
+        $res = $this->giosms_request('/api/v1/send', [
+            'to' => implode(',', $to),
+            'sender_id' => $this->sms_settings()['sms']['sender_id'],
+            'message' => $text,
+            'type' => 'promotional',
+        ], 'cstore-' . md5(home_url() . '|' . implode(',', array_keys($to))));
+        foreach ($to as $id => $_) $out[$id] = $res;
+        return $out;
+    }
+
     /** Answers ['ok' => bool, 'error' => string, 'ref' => provider id]. */
     private function send_sms_message($c, $contact, $to, $is_test = false)
     {
@@ -2410,6 +2524,15 @@ class ComboStoreMarketing
                 $code = (int) ($json['response_code'] ?? 0);
                 if ($code === 202) return ['ok' => true, 'error' => '', 'ref' => (string) ($json['message_id'] ?? '')];
                 return ['ok' => false, 'error' => trim(($json['error_message'] ?? '') ?: ('BulkSMSBD answered ' . ($code ?: wp_remote_retrieve_response_code($res))))];
+
+            case 'giosms':
+                /* Tests and service messages. Promotional campaigns go through send_giosms_promotional. */
+                return $this->giosms_request('/v2/messages', [
+                    'sender' => $sender,
+                    'messageCategory' => 'transactional',
+                    'text' => $text,
+                    'recipients' => [$to],
+                ], 'cstore-' . ($is_test ? wp_generate_uuid4() : md5(home_url() . '|' . (int) $contact->id)));
 
             case 'twilio':
                 $tw = $s['twilio'];
