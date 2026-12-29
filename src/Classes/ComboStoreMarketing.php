@@ -4140,6 +4140,161 @@ class ComboStoreMarketing
 
 
     /* ---------------------------------------------------------------- */
+    /* Inactive customers (the Automation step "inactive_customers")     */
+
+    /**
+     * Puts customers whose last placed order is older than $args['before']
+     * (and, with 'after', not older than that) on lists.
+     *
+     * A person's last order is the newest one with their email or phone, so
+     * someone who ordered again with the same phone and another email is not
+     * inactive. Account ids are not used: staff place orders for others.
+     *
+     * $args: before, after ('' = no limit), list_ids (only added to), or
+     * list_name: a list of its own, made when missing, from which people whose
+     * last order no longer fits are taken off again. limit (new people per
+     * run), tags, preview (change nothing).
+     */
+    public function collect_inactive_customers(array $args)
+    {
+        global $wpdb;
+        $t = $this->tables();
+        $before  = (string) $args['before'];
+        $after   = (string) ($args['after'] ?? '');
+        $limit   = max(1, (int) ($args['limit'] ?? 500));
+        $preview = !empty($args['preview']);
+
+        $own = empty($args['list_ids']);
+        $list_ids = [];
+        $list_name = '';
+        if ($own) {
+            $list_name = mb_substr(sanitize_text_field((string) ($args['list_name'] ?? '')), 0, 150);
+            if ($list_name === '') return $this->fail('Give the list a name, or choose lists.');
+            $id = (int) $wpdb->get_var($wpdb->prepare("SELECT id FROM {$t['lists']} WHERE name = %s ORDER BY id ASC LIMIT 1", $list_name));
+            if (!$id && !$preview) {
+                $wpdb->insert($t['lists'], [
+                    'name' => $list_name,
+                    'description' => 'Kept up to date by an automation: customers who have not ordered for a while.',
+                    'public' => 0,
+                    'created_at' => $this->now(),
+                    'updated_at' => $this->now(),
+                ]);
+                $id = (int) $wpdb->insert_id;
+                if (!$id) return $this->fail('The list could not be created: ' . ($wpdb->last_error ?: 'database error'));
+            }
+            if ($id) $list_ids = [$id];
+        } else {
+            $found = (array) $wpdb->get_results("SELECT id, name FROM {$t['lists']} WHERE id IN ({$this->in_ids($this->ids($args['list_ids'], 100))})");
+            if (!$found) return $this->fail('The chosen lists no longer exist.');
+            foreach ($found as $l) $list_ids[] = (int) $l->id;
+            $list_name = implode(', ', array_map(function ($l) { return $l->name; }, $found));
+        }
+
+        /* Each email + phone pair's last order, newest first, then the last order per email and per phone. */
+        $orders = $wpdb->prefix . 'cstore_orders';
+        $rows = $wpdb->get_results(
+            "SELECT billing_email, billing_phone, MAX(billing_name) billing_name, MAX(created_at) last_order, COUNT(*) orders
+             FROM $orders WHERE " . self::PLACED_SQL . " AND (COALESCE(billing_email,'') <> '' OR COALESCE(billing_phone,'') <> '')
+             GROUP BY billing_email, billing_phone ORDER BY last_order DESC"
+        );
+        if ($wpdb->last_error) return $this->fail('The orders could not be read: ' . $wpdb->last_error);
+
+        $keys = function ($email, $phone) {
+            $out = [];
+            $email = $this->clean_email($email);
+            if ($email) $out[] = 'e' . $email;
+            if ($this->clean_phone($phone)) $out[] = 'p' . substr(preg_replace('/\D+/', '', (string) $phone), -10);
+            return $out;
+        };
+        $last = [];
+        foreach ((array) $rows as $r) {
+            foreach ($keys($r->billing_email, $r->billing_phone) as $k) {
+                if (!isset($last[$k])) $last[$k] = $r->last_order;
+            }
+        }
+        $last_order = function (array $ks) use ($last) {
+            $max = '';
+            foreach ($ks as $k) if (isset($last[$k]) && $last[$k] > $max) $max = $last[$k];
+            return $max;
+        };
+        $fits = function ($date) use ($before, $after) {
+            return $date !== '' && $date < $before && ($after === '' || $date >= $after);
+        };
+
+        /* Who is on every one of the lists already. */
+        $members = $list_ids ? (array) $wpdb->get_results(
+            "SELECT c.id, c.email, c.phone FROM {$t['members']} m JOIN {$t['contacts']} c ON c.id = m.contact_id
+             WHERE m.list_id IN ({$this->in_ids($list_ids)}) GROUP BY c.id, c.email, c.phone HAVING COUNT(*) = " . count($list_ids)
+        ) : [];
+        $on_list = [];
+        $gone = [];
+        foreach ($members as $m) {
+            $ks = $keys($m->email, $m->phone);
+            foreach ($ks as $k) $on_list[$k] = true;
+            /* Someone put on the list by hand, with no order at all, stays. */
+            $date = $last_order($ks);
+            if ($own && $date !== '' && !$fits($date)) $gone[] = (int) $m->id;
+        }
+
+        /* New contacts get the statuses Marketing settings give customers; existing ones keep theirs. */
+        $c = $this->merged_settings()['contacts'];
+        $opts = [
+            'list_ids' => $list_ids,
+            'overwrite' => false,
+            'source' => 'automation',
+            'new_email_status' => !empty($c['auto_subscribe_email']) ? 'subscribed' : 'unsubscribed',
+            'new_sms_status' => !empty($c['auto_subscribe_sms']) ? 'subscribed' : 'unsubscribed',
+        ];
+
+        $out = ['found' => 0, 'added' => 0, 'removed' => 0, 'remaining' => 0, 'failed' => 0];
+        $customers = [];
+        $seen = [];
+        $started = time();
+        foreach ((array) $rows as $r) {
+            $ks = $keys($r->billing_email, $r->billing_phone);
+            if (!$ks) continue;
+            $date = $last_order($ks);
+            if (!$fits($date)) continue;
+
+            /* One person can have several email / phone pairs: count them once. */
+            $dup = array_intersect_key($seen, array_flip($ks));
+            foreach ($ks as $k) $seen[$k] = true;
+            if ($dup) continue;
+            $out['found']++;
+
+            if (array_intersect_key($on_list, array_flip($ks))) continue;
+            if ($out['added'] >= $limit || time() - $started > 60) { $out['remaining']++; continue; }
+
+            $parts = preg_split('/\s+/', trim((string) $r->billing_name), 2);
+            if (!$preview) {
+                $res = $this->upsert_contact([
+                    'email' => $r->billing_email,
+                    'phone' => $r->billing_phone,
+                    'first_name' => $parts[0] ?? '',
+                    'last_name' => $parts[1] ?? '',
+                    'tags' => $args['tags'] ?? [],
+                ], $opts);
+                if (is_wp_error($res)) { $out['failed']++; continue; }
+            }
+            $out['added']++;
+            if (count($customers) < 50) {
+                $customers[] = ['name' => (string) $r->billing_name, 'email' => (string) $r->billing_email, 'phone' => (string) $r->billing_phone, 'last_order' => $date];
+            }
+        }
+
+        if ($gone && !$preview) {
+            foreach (array_chunk($gone, 500) as $chunk) {
+                $out['removed'] += (int) $wpdb->query("DELETE FROM {$t['members']} WHERE list_id = " . (int) $list_ids[0] . " AND contact_id IN ({$this->in_ids($chunk)})");
+            }
+        } else {
+            $out['removed'] = count($gone);
+        }
+
+        return $out + ['list_id' => $list_ids[0] ?? 0, 'list_name' => $list_name, 'customers' => $customers];
+    }
+
+
+    /* ---------------------------------------------------------------- */
     /* Auto-add                                                          */
 
     private function auto_add(array $row, $source)

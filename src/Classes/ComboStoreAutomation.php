@@ -29,7 +29,7 @@ use Firebase\JWT\Key;
  *
  * Steps: ai_text, ai_image, find_posts, create_post, update_post,
  * set_thumbnail, product_seo, translate_slugs, regenerate_slugs, generate_tags,
- * generate_excerpts, rename_thumbnails, assign_order, update_order, add_contact, send_email, http_request, condition, delay. A condition that fails stops
+ * generate_excerpts, rename_thumbnails, assign_order, update_order, add_contact, inactive_customers, send_email, http_request, condition, delay. A condition that fails stops
  * the run as "filtered"; a delay parks it as "waiting" until resume_at.
  *
  * AI keys come from Settings > API Keys (option combo_store_settings,
@@ -69,7 +69,7 @@ class ComboStoreAutomation
 
     const STEPS = [
         'ai_text', 'ai_image', 'find_posts', 'create_post', 'update_post', 'set_thumbnail',
-        'product_seo', 'translate_slugs', 'regenerate_slugs', 'generate_tags', 'generate_excerpts', 'rename_thumbnails', 'assign_order', 'update_order', 'add_contact', 'send_email',
+        'product_seo', 'translate_slugs', 'regenerate_slugs', 'generate_tags', 'generate_excerpts', 'rename_thumbnails', 'assign_order', 'update_order', 'add_contact', 'inactive_customers', 'send_email',
         'http_request', 'condition', 'delay', 'reply_ticket',
     ];
 
@@ -1644,6 +1644,7 @@ class ComboStoreAutomation
             case 'assign_order':  return $this->step_assign_order($c);
             case 'update_order':  return $this->step_update_order($c);
             case 'add_contact':   return $this->step_add_contact($c);
+            case 'inactive_customers': return $this->step_inactive_customers($c);
             case 'send_email':    return $this->step_send_email($c);
             case 'http_request':  return $this->step_http_request($c);
             case 'condition':     return $this->step_condition($c);
@@ -2994,6 +2995,44 @@ class ComboStoreAutomation
         ]);
         if (is_wp_error($res)) return $res;
         return ['contact_id' => (int) $res[0], 'result' => (string) $res[1], 'email' => $email];
+    }
+
+    /** Customers who stopped ordering, put on a Marketing list (ComboStoreMarketing::collect_inactive_customers). */
+    private function step_inactive_customers(array $c)
+    {
+        $marketing = ComboStoreMarketing::$instance ?? null;
+        if (!$marketing) return new WP_Error('no_marketing', 'The Marketing module is not loaded.');
+
+        $unit = in_array($c['unit'] ?? '', ['days', 'weeks', 'months'], true) ? $c['unit'] : 'months';
+        $from = absint(self::str($c, 'amount', '1'));
+        $to   = absint(self::str($c, 'max_amount'));
+        if ($from < 1) return new WP_Error('no_period', 'Say how long ago the last order must be (1 or more).');
+        if ($to && $to <= $from) return new WP_Error('bad_period', '"But not longer than" must be more than "No order for".');
+        $ago = function ($n) use ($unit) {
+            return gmdate('Y-m-d H:i:s', strtotime("-$n $unit", current_time('timestamp')));
+        };
+
+        $chosen = ($c['target'] ?? 'own') === 'lists';
+        $list_ids = $chosen ? self::id_list($c['list_ids'] ?? '') : [];
+        if ($chosen && !$list_ids) return new WP_Error('no_list', 'Choose at least one list.');
+
+        $preview = ($c['mode'] ?? 'save') === 'preview';
+        $res = $marketing->collect_inactive_customers([
+            'before'    => $ago($from),
+            'after'     => $to ? $ago($to) : '',
+            'list_ids'  => $list_ids,
+            'list_name' => self::str($c, 'list_name'),
+            'tags'      => array_values(array_filter(array_map('trim', explode(',', self::str($c, 'tags'))))),
+            'limit'     => min(2000, absint(self::str($c, 'limit', '500')) ?: 500),
+            'preview'   => $preview,
+        ]);
+        if (is_wp_error($res)) return $res;
+
+        $res['summary'] = implode("\n", array_map(function ($p) {
+            return implode(' - ', array_filter([$p['name'], $p['email'], $p['phone'], 'last order ' . substr($p['last_order'], 0, 10)]));
+        }, $res['customers']));
+        $res['preview'] = $preview;
+        return $res;
     }
 
     private function step_send_email(array $c)
